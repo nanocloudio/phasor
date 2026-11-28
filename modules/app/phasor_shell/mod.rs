@@ -63,6 +63,8 @@ mod feature;
 mod gc;
 #[path = "../../common/heap.rs"]
 mod heap;
+#[path = "../../common/host_object.rs"]
+mod host_object;
 #[path = "../../common/job.rs"]
 mod job;
 #[path = "../../common/lex.rs"]
@@ -1227,6 +1229,7 @@ fn advance(state: &mut State) -> Advance {
             units: extra,
         }),
         print: Some((&mut state.printed, &mut state.printed_length)),
+        host: None,
     };
     let metering = agent::Metering {
         policy: &policy,
@@ -1255,6 +1258,7 @@ fn advance(state: &mut State) -> Advance {
         outbox: &mut state.outbox,
         payloads: Some(&mut state.call_payloads),
         resources: Some(&mut state.resources),
+        records: None,
     };
     let seed = state.seed;
     let seeded = usize::from(state.seed_taken) == state.seed.len();

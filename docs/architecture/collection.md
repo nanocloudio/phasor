@@ -67,6 +67,10 @@ its registers. A long chain of operators therefore needs one register rather
 than one per link, and a finished intermediate is not held alive by a register
 nothing will read again.
 
+A host that attaches a host-object registry adds its class prototypes as
+roots, and its own edges as a walk run each time marking drains, before
+compaction may begin: see [host-objects.md](host-objects.md).
+
 The mark worklist is caller-provided and may be too small. When it overflows, a
 cell stays grey and the collector finds it by scanning the handle table instead:
 the order changes, nothing is lost, and the collection still terminates.

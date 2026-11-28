@@ -459,6 +459,16 @@ impl Heap<'_> {
         }
     }
 
+    /// Whether a collection has reached the cell: grey or black. A handle that
+    /// names nothing live has not been reached.
+    pub fn marked(&self, handle: Handle) -> bool {
+        self.slots.get(handle.index as usize).is_some_and(|slot| {
+            slot.generation == handle.generation
+                && slot.kind != CellKind::Free as u8
+                && slot.mark != WHITE
+        })
+    }
+
     /// Take the next grey cell to visit, if the worklist holds one.
     pub fn next_grey(&mut self) -> Option<Handle> {
         while self.worklist_length > 0 {

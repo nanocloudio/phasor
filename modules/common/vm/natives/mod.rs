@@ -1313,6 +1313,9 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
                     Err(self.throw_type_error())
                 }
             }
+            id if id >= native::HOST_BASE => {
+                self.host_native(id - native::HOST_BASE, this, arguments)
+            }
             id if id >= native::BINDING_BASE => {
                 self.host_call(id - native::BINDING_BASE, arguments)
             }

@@ -649,6 +649,15 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
         None
     }
 
+    /// Open a collection now, from the machine's own roots, for
+    /// `collection_step` to carry on: what a host does when it wants the
+    /// heap's verdict — which host objects died — rather than waiting for
+    /// pressure. Answers whether one opened; none does while one is open,
+    /// or without collection storage.
+    pub fn start_collection(&mut self) -> bool {
+        !self.collecting() && self.begin_collection()
+    }
+
     /// Whether a collection is open: begun and not yet finished.
     pub fn collecting(&self) -> bool {
         self.heap.phase() != crate::heap::Phase::Idle
@@ -666,7 +675,7 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
             if self.collection_budget != 0 && ran >= self.collection_budget {
                 return false;
             }
-            crate::gc::collect_slice(self.heap, slice);
+            self.collect_one_slice(slice);
             self.fuel = self.fuel.saturating_sub(u64::from(slice));
             ran += 1;
         }
@@ -813,7 +822,7 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
             return None;
         }
 
-        while crate::gc::collect_slice(self.heap, slice) != crate::heap::Phase::Idle {
+        while self.collect_one_slice(slice) != crate::heap::Phase::Idle {
             // Each slice is charged to the same budget as instructions, so a
             // program that makes a collection necessary pays for it. A
             // collection always finishes: stopping half way would leave a heap
@@ -1122,6 +1131,7 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
         if let Some(bindings) = &self.bindings {
             written += bindings.roots(out.get_mut(written..).unwrap_or(&mut []));
         }
+        written += self.host_roots(out.get_mut(written..).unwrap_or(&mut []));
         for &handle in self.atoms.handles() {
             if let Some(slot) = out.get_mut(written) {
                 *slot = handle;
@@ -1141,7 +1151,11 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
         let Some(roots) = roots.get(..written) else {
             return false;
         };
-        crate::gc::collect(self.heap, roots, slice).is_ok()
+        if self.heap.begin_collection(roots).is_err() {
+            return false;
+        }
+        while self.collect_one_slice(slice) != crate::heap::Phase::Idle {}
+        true
     }
 
     /// The string a value displays as, which is what a caller reporting a
@@ -1169,7 +1183,13 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
             .and_then(|bindings| bindings.binding(binding))
         {
             if descriptor.class == Class::Snapshot {
-                return Ok(Value::number(descriptor.snapshot));
+                let number = descriptor.snapshot;
+                return match arguments.first() {
+                    Some(&view) if self.view_bytes(view)?.is_some() => {
+                        self.read_snapshot_record(binding, view)
+                    }
+                    _ => Ok(Value::number(number)),
+                };
             }
         }
         let promise = self.new_promise()?;
@@ -1211,6 +1231,41 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
             None => return Err(Completion::QUOTA_EXCEEDED),
         }
         Ok(Value::object(promise))
+    }
+
+    /// Copy a snapshot binding's record into a byte view the program owns,
+    /// answering the record's length: as many bytes as the view holds are
+    /// written, and a length past the view's says the view was short.
+    ///
+    /// Nothing is allocated and nothing the program holds reaches the
+    /// host's storage: the read is a bounded copy, which is what lets every
+    /// tier offer it.
+    fn read_snapshot_record(&mut self, binding: u32, view: Value) -> Result<Value, Completion> {
+        let mut record = [0u8; crate::binding::SNAPSHOT_RECORD_MAX];
+        let length = match self.bindings.as_deref() {
+            Some(bindings) => {
+                let held = bindings.snapshot_record(binding);
+                let length = held.len().min(record.len());
+                if let (Some(target), Some(source)) = (record.get_mut(..length), held.get(..length))
+                {
+                    target.copy_from_slice(source);
+                }
+                length
+            }
+            None => 0,
+        };
+        let room = self.typed_array_length(view)?.unwrap_or(0) as usize;
+        let mut index = 0usize;
+        while index < length.min(room) {
+            let byte = record.get(index).copied().unwrap_or(0);
+            self.set_property(
+                view,
+                Key::Index(u32::try_from(index).unwrap_or(0)),
+                Value::number(f64::from(byte)),
+            )?;
+            index += 1;
+        }
+        Ok(Value::number(length as f64))
     }
 
     /// Stage a call's arguments as its payload: each argument as text, one
@@ -1374,6 +1429,15 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
             Some(out) => out.get(..self.payload_length).unwrap_or(&[]),
             None => &[],
         }
+    }
+
+    /// Commit a snapshot binding's record for the turns that follow: the
+    /// host's side of the snapshot form, copied in whole or refused.
+    pub fn commit_snapshot_record(&mut self, binding: u32, record: &[u8]) -> Result<(), CallError> {
+        self.bindings
+            .as_deref_mut()
+            .ok_or(CallError::NotAdmitted)?
+            .set_snapshot_record(binding, record)
     }
 
     /// Record a resource a provider opened, answering the packed handle the

@@ -74,7 +74,7 @@ modules:
   - name: phasor_http
   # The TLS leg takes the identity it verifies from each dial it forwards,
   # and asks the PLATFORM whether the chain is good: `trust: system` is the
-  # `trust` contract (class 0x1D), where the host applies its own policy --
+  # `trust` contract (class 0x14), where the host applies its own policy --
   # path building, name constraints, EKU, the public root set as the
   # distribution maintains it -- and answers yes or no. No anchors are baked
   # in, so this reaches any origin the host itself would, and a root the

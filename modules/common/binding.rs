@@ -111,6 +111,9 @@ pub enum CallError {
     StaleHandle,
     /// The handle table is full.
     HandlesFull,
+    /// A snapshot record does not fit the region its binding has, or the
+    /// host attached no region for records.
+    RecordTooLong,
 }
 
 /// One call waiting for its completion.
@@ -291,7 +294,22 @@ pub struct Bindings<'a> {
     /// Resources providers opened, addressed by handle. Empty where a host
     /// attached none, which is a host whose bindings return values only.
     resources: Option<&'a mut [Resource]>,
+    /// Snapshot records, one region of `record_stride` bytes per binding
+    /// index: a little-endian `u16` length, then the record. Empty where a
+    /// host attached none, and then a snapshot is its number alone.
+    records: Option<&'a mut [u8]>,
+    record_stride: usize,
 }
+
+/// The most bytes one snapshot record carries.
+///
+/// A record is copied in by the host at a commit and copied out by the
+/// program into a buffer it owns, so neither end ever holds the other's
+/// memory and the bound is the whole of what a read can cost.
+pub const SNAPSHOT_RECORD_MAX: usize = 256;
+
+/// The bytes a region spends on its length.
+pub const SNAPSHOT_RECORD_HEADER: usize = 2;
 
 impl<'a> Bindings<'a> {
     /// The table's state, to be restored onto the same storage later.
@@ -317,6 +335,8 @@ impl<'a> Bindings<'a> {
             pending,
             next_request: 1,
             resources: None,
+            records: None,
+            record_stride: 0,
         }
     }
 
@@ -434,6 +454,8 @@ impl<'a> Bindings<'a> {
             pending,
             next_request: save.next_request,
             resources: None,
+            records: None,
+            record_stride: 0,
         }
     }
 
@@ -488,6 +510,58 @@ impl<'a> Bindings<'a> {
         }
         slot.snapshot = value;
         Ok(())
+    }
+
+    /// Attach where snapshot records live: `stride` bytes per binding index,
+    /// at most `SNAPSHOT_RECORD_HEADER + SNAPSHOT_RECORD_MAX`. The storage is
+    /// the caller's and outlives the table, so a record committed on one step
+    /// is read on the next; a fresh table's caller zeroes it, an adopting one
+    /// does not.
+    pub fn attach_records(&mut self, records: &'a mut [u8], stride: usize) {
+        self.record_stride = stride.min(SNAPSHOT_RECORD_HEADER + SNAPSHOT_RECORD_MAX);
+        self.records = Some(records);
+    }
+
+    /// Copy a snapshot binding's record in: the host's commit. A record
+    /// longer than the binding's region is refused whole, not cut.
+    pub fn set_snapshot_record(&mut self, index: u32, record: &[u8]) -> Result<(), CallError> {
+        let slot = self.binding(index).ok_or(CallError::NotAdmitted)?;
+        if slot.class != Class::Snapshot {
+            return Err(CallError::ClassMismatch);
+        }
+        let stride = self.record_stride;
+        let region = self
+            .records
+            .as_deref_mut()
+            .and_then(|records| {
+                records.get_mut(index as usize * stride..(index as usize + 1) * stride)
+            })
+            .ok_or(CallError::RecordTooLong)?;
+        let (length, body) = region.split_at_mut(SNAPSHOT_RECORD_HEADER.min(stride));
+        let target = body
+            .get_mut(..record.len())
+            .ok_or(CallError::RecordTooLong)?;
+        target.copy_from_slice(record);
+        let count = u16::try_from(record.len()).map_err(|_| CallError::RecordTooLong)?;
+        length.copy_from_slice(&count.to_le_bytes());
+        Ok(())
+    }
+
+    /// A snapshot binding's record as last committed; empty when none was.
+    pub fn snapshot_record(&self, index: u32) -> &[u8] {
+        let stride = self.record_stride;
+        let Some(region) = self.records.as_deref().and_then(|records| {
+            records.get(index as usize * stride..(index as usize + 1) * stride)
+        }) else {
+            return &[];
+        };
+        let Some(&[low, high]) = region.get(..SNAPSHOT_RECORD_HEADER) else {
+            return &[];
+        };
+        let length = usize::from(u16::from_le_bytes([low, high]));
+        region
+            .get(SNAPSHOT_RECORD_HEADER..SNAPSHOT_RECORD_HEADER + length)
+            .unwrap_or(&[])
     }
 
     /// Calls outstanding across every binding.

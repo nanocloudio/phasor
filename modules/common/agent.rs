@@ -67,6 +67,9 @@ pub struct Storage<'a> {
     /// Where the resources a provider opened are held, addressed by handle.
     /// A host whose bindings open none attaches none.
     pub resources: Option<&'a mut [crate::binding::Resource]>,
+    /// Where snapshot records are held, and the bytes each binding's region
+    /// takes. A host whose snapshots are numbers alone attaches none.
+    pub records: Option<(&'a mut [u8], usize)>,
 }
 
 /// Build the borrowed `Storage` from any struct holding the machine's buffers
@@ -103,6 +106,7 @@ macro_rules! agent_storage {
             outbox: &mut $s.outbox,
             payloads: None,
             resources: None,
+            records: None,
         }
     };
 }
@@ -137,6 +141,8 @@ pub struct Attachments<'a, 'u> {
     pub compiler: Option<InPlaceCompiler<'a, 'u>>,
     /// Where a host-installed `print` writes, and how much of it is filled.
     pub print: Option<(&'a mut [u8], &'a mut usize)>,
+    /// A host-object registry and the embedder's natives and edges.
+    pub host: Option<crate::vm::HostAttach<'a>>,
 }
 
 impl<'a, 'u> Attachments<'a, 'u> {
@@ -148,6 +154,7 @@ impl<'a, 'u> Attachments<'a, 'u> {
         module_cycles: &[],
         compiler: None,
         print: None,
+        host: None,
     };
 }
 
@@ -293,6 +300,10 @@ fn begin<'u, R>(
     if let Some(resources) = storage.resources.take() {
         bindings.attach_resources(resources);
     }
+    if let Some((records, stride)) = storage.records.take() {
+        records.fill(0);
+        bindings.attach_records(records, stride);
+    }
     for binding in attach.admitted {
         if bindings.admit(*binding).is_err() {
             return Err(AgentError::Binding);
@@ -342,6 +353,9 @@ pub fn adopt<'u, R>(
     let mut bindings = Bindings::adopt(storage.descriptors, storage.pending, &saves.bindings);
     if let Some(resources) = storage.resources.take() {
         bindings.adopt_resources(resources);
+    }
+    if let Some((records, stride)) = storage.records.take() {
+        bindings.attach_records(records, stride);
     }
     Ok(run(
         units,
@@ -436,6 +450,9 @@ fn run<'a, 'u, R>(
     }
     if let Some((sink, length)) = attach.print {
         machine.attach_print(sink, length);
+    }
+    if let Some(host) = attach.host {
+        machine.attach_host(host);
     }
     if let Some(saves) = saves {
         machine.restore_all(saves);

@@ -277,8 +277,8 @@ that changed on the way does not run: its bytes are its identity.
 ## Run in WebAssembly
 
 A graph with `target: wasm` builds into one self-contained bundle: kernel,
-modules, and config in a single `.wasm` file. It needs the Fluxor wasm kernel at
-`target/wasm/firmware.wasm`.
+modules, and config in a single `.wasm` file. Its kernel is the pinned Fluxor
+`fluxor.wasm` runtime, which `fluxor sync` installs.
 
 ```sh
 cat > /tmp/interpreter.yaml <<'EOF'

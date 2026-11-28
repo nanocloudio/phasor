@@ -22,16 +22,10 @@ pub fn collect_slice(heap: &mut Heap<'_>, budget: u32) -> Phase {
     match heap.phase() {
         Phase::Idle => Phase::Idle,
         Phase::Marking => {
-            let mut visited = 0u32;
-            while visited < budget {
-                let Some(handle) = heap.next_grey() else {
-                    heap.begin_compaction();
-                    return heap.phase();
-                };
-                trace(heap, handle);
-                visited += 1;
+            if mark_slice(heap, budget) {
+                heap.begin_compaction();
             }
-            Phase::Marking
+            heap.phase()
         }
         Phase::Compacting => {
             if heap.compact_step(budget) {
@@ -41,6 +35,23 @@ pub fn collect_slice(heap: &mut Heap<'_>, budget: u32) -> Phase {
             }
         }
     }
+}
+
+/// Visit up to `budget` grey cells, answering whether none is left.
+///
+/// Marking that has drained is not yet over: a caller with references the
+/// heap cannot see — a host object registry's edges — shades what they reach
+/// here, and moves to compaction only once a drain shades nothing more.
+pub fn mark_slice(heap: &mut Heap<'_>, budget: u32) -> bool {
+    let mut visited = 0u32;
+    while visited < budget {
+        let Some(handle) = heap.next_grey() else {
+            return true;
+        };
+        trace(heap, handle);
+        visited += 1;
+    }
+    false
 }
 
 /// Run a whole collection, in slices of `budget`, from `roots`.

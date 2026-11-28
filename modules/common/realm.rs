@@ -688,6 +688,12 @@ pub mod native {
     /// The first identifier a host binding takes. A binding's own index is
     /// added to it, so every admitted binding is its own callable function.
     pub const BINDING_BASE: u32 = 1024;
+
+    /// The first identifier an embedder's own native takes: everything from
+    /// here up is dispatched to the function the host attached with its
+    /// host-object registry, less this base. Bindings take the identifiers
+    /// between `BINDING_BASE` and here.
+    pub const HOST_BASE: u32 = 0x4000_0000;
 }
 
 /// The error kinds the engine itself throws.
@@ -1409,6 +1415,8 @@ pub enum Entry<'a> {
     Method(&'a [u8], u32),
     /// A native getter under an ASCII name: configurable, no setter.
     Getter(&'a [u8], u32),
+    /// A native getter and setter under an ASCII name: configurable.
+    Accessor(&'a [u8], u32, u32),
 }
 
 /// Put every row of `entries` on `target`, in order.
@@ -1428,8 +1436,37 @@ pub fn install(
         match *entry {
             Entry::Method(name, id) => method(heap, atoms, target, name, id, function_prototype)?,
             Entry::Getter(name, id) => accessor(heap, atoms, target, name, id, function_prototype)?,
+            Entry::Accessor(name, get, set) => {
+                accessor_pair(heap, atoms, target, name, get, set, function_prototype)?;
+            }
         }
     }
+    Ok(())
+}
+
+/// Put a native getter and setter on an object under an ASCII name.
+fn accessor_pair(
+    heap: &mut Heap<'_>,
+    atoms: &mut Atoms<'_>,
+    target: Handle,
+    name: &[u8],
+    get: u32,
+    set: u32,
+    function_prototype: Handle,
+) -> Result<(), ObjectError> {
+    let getter = object::create_native(heap, Value::object(function_prototype), get, 0)?;
+    let setter = object::create_native(heap, Value::object(function_prototype), set, 0)?;
+    let key = key_of(heap, atoms, name)?;
+    object::define_own_property(
+        heap,
+        target,
+        key,
+        Descriptor::accessor(
+            Value::object(getter),
+            Value::object(setter),
+            attribute::CONFIGURABLE,
+        ),
+    )?;
     Ok(())
 }
 

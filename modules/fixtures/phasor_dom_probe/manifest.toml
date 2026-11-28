@@ -1,0 +1,18 @@
+version          = "0.0.1"
+hardware_targets = ["rp2350", "bcm2712", "wasm", "linux"]
+
+[[ports]]
+name         = "report"
+direction    = "output"
+content_type = "OctetStream"
+buffer_size  = 256
+
+[[ports]]
+name         = "exit"
+index        = 1
+direction    = "output"
+content_type = "OctetStream"
+buffer_size  = 16
+
+[observability]
+exempt = "finite spike fixture; its report and exit ports are the asserted evidence"

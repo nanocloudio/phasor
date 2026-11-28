@@ -46,6 +46,8 @@ mod feature;
 mod gc;
 #[path = "../../common/heap.rs"]
 mod heap;
+#[path = "../../common/host_object.rs"]
+mod host_object;
 #[path = "../../common/job.rs"]
 mod job;
 #[path = "../../common/lex.rs"]

@@ -50,6 +50,13 @@ pub mod drbg;
 mod eval;
 #[path = "vm/host.rs"]
 mod host;
+#[path = "vm/host_objects.rs"]
+mod host_objects;
+#[allow(
+    unused_imports,
+    reason = "the embedder's side of host objects, which a module that attaches none never names"
+)]
+pub use host_objects::{HostAttach, HostFn};
 #[path = "vm/iteration.rs"]
 mod iteration;
 #[path = "vm/json.rs"]
@@ -693,6 +700,9 @@ pub struct Vm<'a, 'u, 'h, 'atoms> {
     regexp_subject: Option<&'a mut [u16]>,
     /// The bindings this isolate was granted, when a host attached any.
     bindings: Option<&'a mut Bindings<'a>>,
+    /// The host-object registry, and the embedder's natives and edges, when
+    /// a host attached them. See `attach_host`.
+    host: Option<HostAttach<'a>>,
     /// Call records the program produced and the host has not taken.
     outbox: Option<&'a mut [CallRecord]>,
     outbox_length: usize,
@@ -784,6 +794,7 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
             host_stack_limit: 0,
             collection_budget: 0,
             random_state: RANDOM_SEED,
+            host: None,
             entropy: drbg::Drbg::UNSEEDED,
             realms: [Some(realm), None, None, None],
             unit_realm: [0; MAX_UNIT_REALMS],

@@ -232,6 +232,11 @@ const INTERNAL_GENERATOR: u8 = 7;
 /// A mapped arguments object: its function environment and how many leading
 /// indices alias parameter slots.
 const INTERNAL_ARGUMENTS: u8 = 8;
+/// A host object: its identity is an entry of the embedder's registry, the
+/// entry's index in `CODE` and its generation in `EXTRA`, and `SLOT` holds the
+/// one value the embedder keeps on it. `FLAGS` stays zero, so it is never
+/// taken for a constructor.
+const INTERNAL_HOST: u8 = 9;
 
 /// Function flags.
 pub mod function_flag {
@@ -472,6 +477,57 @@ pub fn unmap_argument(heap: &mut Heap<'_>, object: Handle, index: u32) -> Result
     let mut mask = read_u32(cell, layout::EXTRA);
     mask &= !(1u32 << index);
     write_u32(cell, layout::EXTRA, mask);
+    Ok(())
+}
+
+/// Create a host object standing for registry entry `index` at `generation`.
+pub fn create_host(
+    heap: &mut Heap<'_>,
+    prototype: Value,
+    index: u32,
+    generation: u32,
+) -> Result<Handle, ObjectError> {
+    let handle = create(heap, prototype)?;
+    let cell = heap.cell_mut(handle)?;
+    cell[layout::INTERNAL] = INTERNAL_HOST;
+    write_u32(cell, layout::CODE, index);
+    write_u32(cell, layout::EXTRA, generation);
+    Value::UNDEFINED.encode_at(cell, layout::SLOT);
+    Ok(handle)
+}
+
+/// The registry entry a host object names, as its index and generation.
+pub fn host_entry(heap: &Heap<'_>, object: Handle) -> Result<Option<(u32, u32)>, ObjectError> {
+    let cell = object_cell(heap, object)?;
+    if cell[layout::INTERNAL] != INTERNAL_HOST {
+        return Ok(None);
+    }
+    Ok(Some((
+        read_u32(cell, layout::CODE),
+        read_u32(cell, layout::EXTRA),
+    )))
+}
+
+/// The value the embedder keeps on a host object. It is traced as the
+/// object's own, so it lives exactly as long as the object does.
+pub fn host_value(heap: &Heap<'_>, object: Handle) -> Result<Option<Value>, ObjectError> {
+    let cell = object_cell(heap, object)?;
+    if cell[layout::INTERNAL] != INTERNAL_HOST {
+        return Ok(None);
+    }
+    Ok(Some(Value::decode_at(cell, layout::SLOT)))
+}
+
+pub fn set_host_value(
+    heap: &mut Heap<'_>,
+    object: Handle,
+    value: Value,
+) -> Result<(), ObjectError> {
+    let cell = heap.cell_mut(object)?;
+    if cell[layout::INTERNAL] != INTERNAL_HOST {
+        return Ok(());
+    }
+    value.encode_at(cell, layout::SLOT);
     Ok(())
 }
 
