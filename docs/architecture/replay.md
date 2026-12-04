@@ -40,6 +40,12 @@ and requires the same outcome.
 - The outcome digest: the outcome kind and the text of the value produced, so
   two runs that built equal values in different cells agree.
 
+A time does not have to be recorded where the deployment feeds it: under
+`phasor_time`'s `source: frame` every answer, `now` and `sleep` alike, is a
+function of the `clock.time` messages received on `time_in` and the order of
+the calls, so the fed times are the record. An offline run fed the same times
+answers the same way every time (`tests/e2e/clock_frame.sh`).
+
 A recording that saw more events than it can hold says so, and then reproduces
 nothing. An incomplete recording that silently compared equal would be worse
 than no recording at all.

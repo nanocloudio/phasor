@@ -8,6 +8,15 @@
 //! Nothing here converts the sample into an ECMAScript value: what crosses the
 //! boundary is a number, and what the language makes of it is the engine's.
 //!
+//! A deployment may also feed the time in rather than let the adapter read a
+//! platform clock (`source: frame`): FMP `clock.time` messages on `time_in`,
+//! each a u64 count of microseconds, as a document engine's ticker or an
+//! offline renderer sends them. Then `now` answers the last time received, in
+//! milliseconds (0 before the first), and a `sleep` completes when a received
+//! time reaches its deadline and never from wall time. Every answer is a pure
+//! function of the times received and the order of the calls, so a run fed
+//! the same times answers the same way, and a recording of them replays it.
+//!
 //! The adapter also serves waiting. A `sleep` call is held rather than
 //! answered, and answers when the delay it named has passed, which is what a
 //! timer is: a program asks to be told later, and the deployment decides
@@ -16,10 +25,6 @@
 //! than the deployment admits.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -28,20 +33,20 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use binding::{
     Answer, CallRecord, Cause, CompletionRecord, Disposition, CALL_FRAME, COMPLETION_FRAME,
@@ -51,12 +56,18 @@ use binding::{
 const SOURCE_MONOTONIC_MS: u8 = 0;
 const SOURCE_MONOTONIC_US: u8 = 1;
 const SOURCE_UNIX_MS: u8 = 2;
+/// The last time `time_in` carried, in milliseconds.
+const SOURCE_FRAME: u8 = 3;
+
+/// The FMP message a fed time arrives as: its payload a u64 LE count of
+/// microseconds.
+const CLOCK_TIME: u32 = abi::wire::fnv1a32(b"clock.time");
 
 const STAGE: usize = 8;
 /// Calls held waiting for their delay to pass.
 const SLEEPERS: usize = 16;
-/// The method a call names: the sample, or the wait.
-const METHOD_NOW: u32 = 0;
+/// The method a wait names. Every other call is answered with a sample
+/// (`now`, method 0).
 const METHOD_SLEEP: u32 = 1;
 /// The longest delay this adapter will hold a call for, in milliseconds. A
 /// program that asks for longer is answered at the ceiling rather than
@@ -106,6 +117,10 @@ struct State {
     quota: u32,
     /// Calls waiting for their delay to pass.
     sleepers: [Sleeper; SLEEPERS],
+    /// The fed time (`source: frame`): FMP `clock.time` on this input.
+    time_in: i32,
+    /// The last time received, in microseconds; 0 until the first arrives.
+    fed_us: u64,
     hung_up: bool,
     phase: u8,
 }
@@ -113,8 +128,8 @@ struct State {
 fluxor_rt::define_params! {
     State;
 
-    1, source, u8, 0, enum { monotonic_ms=0, monotonic_us=1, unix_ms=2 }
-        => |s, d, len| { s.source = p_u8(d, len, 0, 0); };
+    1, source, u8, 0, enum { monotonic_ms=0, monotonic_us=1, unix_ms=2, frame=3 }
+        => |s, d, len| { s.source = p_u8(d, len, 0, SOURCE_MONOTONIC_MS); };
     2, quota, u32, 0
         => |s, d, len| { s.quota = p_u32(d, len, 0, 0); };
 }
@@ -131,6 +146,39 @@ unsafe fn apply_params(state: &mut State, params: *const u8, params_len: usize) 
     }
 }
 
+/// The clock waits are measured on, in milliseconds: the fed time under
+/// `source: frame`, the monotonic clock otherwise.
+fn wait_clock(state: &State, syscalls: &SyscallTable) -> u64 {
+    if state.source == SOURCE_FRAME {
+        return state.fed_us / 1000;
+    }
+    // SAFETY: one call through the loader's table, live for the module's
+    // lifetime, with no arguments.
+    unsafe { dev_millis(syscalls) }
+}
+
+/// Take every time `time_in` has carried since the last step; the last one
+/// is the time now. A message of another type, or one too short to hold a
+/// time, is not a time and is passed over.
+fn take_times(state: &mut State, syscalls: &SyscallTable) {
+    if state.source != SOURCE_FRAME || state.time_in < 0 {
+        return;
+    }
+    let mut payload = [0u8; 8];
+    loop {
+        // SAFETY: `payload` is valid for its 8 bytes, and the read takes at
+        // most that many; longer payloads are drained by `msg_read`.
+        let (kind, length) =
+            unsafe { msg_read(syscalls, state.time_in, payload.as_mut_ptr(), payload.len()) };
+        if kind == 0 && length == 0 {
+            return;
+        }
+        if kind == CLOCK_TIME && usize::from(length) >= payload.len() {
+            state.fed_us = u64::from_le_bytes(payload);
+        }
+    }
+}
+
 /// Hold a call until its delay has passed, answering whether it was held.
 ///
 /// The delay arrives as the payload's digits, which is how a number crosses
@@ -140,9 +188,7 @@ fn hold(state: &mut State, record: &CallRecord, delay: u64, syscalls: &SyscallTa
     let Some(slot) = state.sleepers.iter().position(|held| !held.live) else {
         return false;
     };
-    // SAFETY: one call through the loader's table, live for the module's
-    // lifetime, with arguments that are plain numbers.
-    let now = unsafe { dev_millis(syscalls) };
+    let now = wait_clock(state, syscalls);
     state.sleepers[slot] = Sleeper {
         request: record.request,
         trace: record.trace,
@@ -199,6 +245,7 @@ fn answer(state: &State, record: &CallRecord, syscalls: &SyscallTable) -> Comple
         match state.source {
             SOURCE_MONOTONIC_US => dev_micros(syscalls),
             SOURCE_UNIX_MS => dev_unix_millis(syscalls),
+            SOURCE_FRAME => state.fed_us / 1000,
             _ => dev_millis(syscalls),
         }
     };
@@ -214,7 +261,7 @@ fn answer(state: &State, record: &CallRecord, syscalls: &SyscallTable) -> Comple
 entry! {
     State;
     primary { request_in, reply_out }
-    inputs {}
+    inputs { time_in = 1 }
     outputs {}
     params apply_params
 }
@@ -238,6 +285,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.phase == 1 {
         return StepReturn::Done;
     }
+    // The fed time first, so a call served in this step reads the latest.
+    take_times(state, syscalls);
     // One request is taken only when there is room for its answer.
     if state.staged + COMPLETION_FRAME <= state.replies.len() {
         if !state.frame_ready
@@ -288,12 +337,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
     }
 
-    // A held call is answered when the delay it named has passed. Nothing
-    // here runs program code: the answer settles a promise, and whatever
-    // waits on it runs as a job in the isolate.
-    // SAFETY: one call through the loader's table, live for the module's
-    // lifetime, with arguments that are plain numbers.
-    let now = unsafe { dev_millis(syscalls) };
+    // A held call is answered when the delay it named has passed, on the
+    // clock waits are measured on. Nothing here runs program code: the answer
+    // settles a promise, and whatever waits on it runs as a job in the
+    // isolate.
+    let now = wait_clock(state, syscalls);
     let mut slot = 0usize;
     while slot < SLEEPERS {
         let sleeper = state.sleepers[slot];

@@ -3,7 +3,7 @@
 
 #![allow(
     unexpected_cfgs,
-    reason = "the omit flags belong to the variants of the modules that can leave a library area out; a module that declares no variant receives no matching --check-cfg, and for it every flag is absent, which is the whole language"
+    reason = "the native table registers the RegExp and JSON entries unless omit_regexp or omit_json; only a trimming variant declares those flags to --check-cfg"
 )]
 
 use super::*;
@@ -32,67 +32,20 @@ mod strings;
 mod symbols;
 #[path = "uri.rs"]
 mod uri;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use arrays::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use collections::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use functions::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use iterators::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use math::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use numbers::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use objects::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use reflect::*;
 #[cfg(not(feature = "omit_regexp"))]
 #[allow(
     unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
+    reason = "the RegExp natives' pub(super) entries, present unless omit_regexp, unreferenced by a native table that registers no RegExp methods"
 )]
 use regexps::*;
 #[allow(
     unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
+    reason = "the native-function table's child files export their pub(super) natives to it; a build with library areas omitted registers none from some of them"
 )]
-use strings::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use symbols::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use uri::*;
+use {
+    arrays::*, collections::*, functions::*, iterators::*, math::*, numbers::*, objects::*,
+    reflect::*, strings::*, symbols::*, uri::*,
+};
 
 impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
     /// `Symbol`, and what a symbol carries.

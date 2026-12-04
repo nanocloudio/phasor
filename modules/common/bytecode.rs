@@ -11,7 +11,7 @@
 //! therefore produces the same bytes on every target, and the image's digest is
 //! its identity.
 
-use crate::digest::{Digest, Hasher};
+use crate::digest::{ConstHasher, Digest};
 
 /// Bumped whenever the meaning of any existing encoding changes. It is one
 /// input to the format digest, which is what an image is actually admitted
@@ -1055,10 +1055,15 @@ pub fn width_for(signature: Signature, operands: &[i64]) -> Width {
 /// opcode number, its operand kinds, the record sizes, and the format tag are
 /// hashed, so any change to the format changes the digest and every image
 /// compiled under the old one fails admission.
-pub fn format_digest() -> Digest {
-    let mut hasher = Hasher::new();
-    hasher.update(&FORMAT_TAG);
-    hasher.update(&[
+///
+/// Every compile writes it and every admission checks it -- an `eval` does
+/// both -- so it is computed once, by the compiler.
+pub const fn format_digest() -> Digest {
+    FORMAT_DIGEST
+}
+
+const FORMAT_DIGEST: Digest = {
+    let mut hasher = ConstHasher::new().update(&FORMAT_TAG).update(&[
         PREFIX_WIDE,
         PREFIX_EXTRA_WIDE,
         FUNCTION_RECORD_SIZE as u8,
@@ -1067,21 +1072,21 @@ pub fn format_digest() -> Digest {
         HEADER_SIZE as u8,
     ]);
     let mut byte = 0u16;
-    while byte <= u16::from(Opcode::MAX_BYTE) {
-        let value = u8::try_from(byte).unwrap_or(0);
+    while byte <= Opcode::MAX_BYTE as u16 {
+        let value = byte as u8;
         if let Some(opcode) = Opcode::from_byte(value) {
             let signature = opcode.signature();
-            hasher.update(&[value, signature.count]);
+            hasher = hasher.update(&[value, signature.count]);
             let mut index = 0usize;
             while index < signature.count as usize {
-                hasher.update(&[operand_kind_tag(signature.kinds[index])]);
+                hasher = hasher.update(&[operand_kind_tag(signature.kinds[index])]);
                 index += 1;
             }
         }
         byte += 1;
     }
     hasher.finish()
-}
+};
 
 const fn operand_kind_tag(kind: OperandKind) -> u8 {
     match kind {

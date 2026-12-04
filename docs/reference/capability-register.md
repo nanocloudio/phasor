@@ -169,6 +169,31 @@ the program runs, and reading it is local. That is what lets a clock be a
 capability and still answer at once, with no channel round trip inside a
 synchronous language operation.
 
+Where the value comes from depends on the host. The shell fetches a clock's
+`now` itself, with a call, before each input it runs. The isolate takes the
+value of a snapshot member of a declared interface (below) from an adapter
+across the graph, on its `snapshot_in` port: the adapter sends a frame
+whenever its state changes, and the isolate takes what has arrived only
+between turns -- before the body runs, and whenever the body is done and no
+reaction is queued. A value therefore never changes while a turn runs, and a
+turn reads the last one sent before it began. The frame is
+`binding::SnapshotFrame`:
+
+```text
+name    [0..32]   the binding's name: capability::name_of(interface, member)
+value   [32..40]  the number the member reads as, an f64's bits, LE
+length  [40..42]  the record's length, u16 LE, at most 256
+record  then      that many bytes
+```
+
+A program reads the number with `member()` and copies the record out with
+`member(view)`, which answers its length. Records are held per binding index;
+the embedded profile holds them for `host` and the first three grants only
+(1 KiB), so a deployment lists its snapshot grants first, and a snapshot
+granted later reads its number with an empty record. The register's own
+snapshot member, `wasi:clocks/wall-clock#now`, stays a call in the isolate:
+it supplies no value for it.
+
 Whether the transport underneath is encrypted is the deployment's to say and
 no part of the interface: a graph that puts Fluxor's `tls` between the adapter
 and the socket changes neither the binding nor the façade, and a program
@@ -192,8 +217,8 @@ may contain. With no provider wired, a write is refused rather than kept
 somewhere it would not survive.
 
 A provider may answer a read with "not yet" rather than with bytes or a
-refusal: Fluxor's `EAGAIN`, which the contract says a consumer must treat as
-ask-again and never as absent. A write's "not yet" is `EINPROGRESS`: taken,
+refusal: Fluxor's `RETRY`, which the contract says a consumer must treat as
+ask-again and never as absent. A write's "not yet" is `IN_PROGRESS`: taken,
 not yet decided, and asked again with the same request until the decision
 comes back. The adapter holds either call and asks on its next step. On
 WebAssembly both the object and the filesystem providers fetch from the
@@ -375,6 +400,45 @@ reader. There is no process, environment, or subprocess interface, and no
 interface for spawning another isolate. Each is absent rather than
 half-present: a program finds nothing, and a deployment cannot grant what does
 not exist.
+
+## Declared interfaces
+
+An embedder serves interfaces this register has no entry for: a document
+engine's model, a shell's widget tree, any host with its own state. A
+deployment declares them, in the same text to the isolate and to the router,
+as their `declare` parameter:
+
+```yaml
+- name: phasor_isolate
+  params:
+    surface: 1
+    declare: "prism:model=state:0:snapshot,commit:1:async,next:2:async"
+    grants: "prism:model#state, prism:model#commit, prism:model#next"
+- name: phasor_host_router
+  params:
+    interface: "prism:model"
+    declare: "prism:model=state:0:snapshot,commit:1:async,next:2:async"
+    grants: "prism:model#state, prism:model#commit, prism:model#next"
+```
+
+The grammar is `<interface>[@<word>]=<member>:<method>:<class>,...`, with
+further interfaces after a `;`. `class` is `async` or `snapshot`. `word` is the
+global a surfaced program finds the members under, the interface's last
+segment when it is left out (`model` above). A member name is at most sixteen
+bytes; a table is at most 512, carried chunked. The parameter is `declare`
+rather than `interfaces` because the router already has an `interface` (its
+legs), and two names a letter apart are a misconfiguration waiting to happen.
+
+A declared interface is named, granted, digested and refused exactly as a
+register entry is: `capability::name_of` gives its members' names, an image
+that requires one is refused at admission unless the deployment granted it,
+and the router maps a call to the declared method. Two things it cannot do:
+redeclare an interface the register holds (the register's members stand), and
+survive a typo -- a table that does not read is refused whole, and nothing of
+it is admitted, so a mistake shows as a missing interface rather than a
+missing member. `examples/capabilities/model.yaml` is such a deployment, with
+`phasor_snapshot_feed` standing in for the embedder's adapter, and
+`tests/e2e/model.sh` drives it.
 
 ## Adding one
 

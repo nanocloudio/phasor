@@ -17,7 +17,7 @@
 //! textual macro, consumed through `#[macro_use] mod entry;` in the entry
 //! file, never `#[macro_export]`.
 
-/// Emit `module_facts!`, `module_init`, and `module_new` for `$state`.
+/// Emit `module_facts!` and `module_new` for `$state`.
 ///
 /// ```ignore
 /// entry! {
@@ -34,7 +34,10 @@
 /// index; `params` names an `unsafe fn(&mut State, *const u8, usize)`, or is
 /// omitted; `stack` states a stack depth the build cannot measure, or is
 /// omitted. Every field not named is zero.
-#[allow(unused_macros, reason = "consumed by the fmods that include this file")]
+#[allow(
+    unused_macros,
+    reason = "entry! is defined for the fmods that mount entry.rs; a crate that mounts entry.rs without expanding entry! would otherwise warn"
+)]
 macro_rules! entry {
     (
         $state:ty;
@@ -48,16 +51,12 @@ macro_rules! entry {
         // its state, and a stack the build cannot measure where one is named.
         fluxor_rt::module_facts! { state: $state $(, stack: $stack)? }
 
-        #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-        #[link_section = ".text.module_init"]
-        pub extern "C" fn module_init(_syscalls: *const core::ffi::c_void) {}
-
         // Not `expect`: this macro is expanded by every module, and a module
         // whose `module_new` keeps no parameters never derefs the pointer, so
         // the lint fires in some crates and not others.
         #[allow(
             clippy::not_unsafe_ptr_arg_deref,
-            reason = "the ABI fixes this signature: the loader passes the parameter block as a raw pointer and length, and the module reads it once under the contract that it is valid for that length"
+            reason = "entry!'s primary-pair module_new: the ABI fixes this signature and the loader hands the parameter block as a pointer and length; a module that declares params derefs it, one that declares none does not, so expect would fail in half the expansions"
         )]
         #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
         #[link_section = ".text.module_new"]
@@ -114,16 +113,12 @@ macro_rules! entry {
         // its state, and a stack the build cannot measure where one is named.
         fluxor_rt::module_facts! { state: $state $(, stack: $stack)? }
 
-        #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
-        #[link_section = ".text.module_init"]
-        pub extern "C" fn module_init(_syscalls: *const core::ffi::c_void) {}
-
         // Not `expect`: this macro is expanded by every module, and a module
         // whose `module_new` keeps no parameters never derefs the pointer, so
         // the lint fires in some crates and not others.
         #[allow(
             clippy::not_unsafe_ptr_arg_deref,
-            reason = "the ABI fixes this signature: the loader passes the parameter block as a raw pointer and length, and the module reads it once under the contract that it is valid for that length"
+            reason = "entry!'s output-only module_new, the same fixed ABI signature as the primary-pair arm: the pointer is dereferenced only when the module declares params"
         )]
         #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
         #[link_section = ".text.module_new"]
@@ -182,7 +177,10 @@ macro_rules! entry {
 ///
 /// This belongs at the top of `module_step`, after the null and port checks
 /// and before any work.
-#[allow(unused_macros, reason = "consumed by the fmods that include this file")]
+#[allow(
+    unused_macros,
+    reason = "announce_ready! is defined for the fmods that mount entry.rs; a crate that mounts entry.rs without expanding announce_ready! would otherwise warn"
+)]
 macro_rules! announce_ready {
     ($state:expr) => {
         if !$state.announced {

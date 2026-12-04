@@ -10,10 +10,6 @@
 //! stream said it was, which is what makes a closure a closed thing.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -22,30 +18,30 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/bytecode.rs"]
-mod bytecode;
+pub mod bytecode;
 #[path = "../../common/capability.rs"]
-mod capability;
+pub mod capability;
 #[path = "../../common/closure.rs"]
-mod closure;
+pub mod closure;
 #[path = "../../common/diagnostic.rs"]
-mod diagnostic;
+pub mod diagnostic;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/feature.rs"]
-mod feature;
+pub mod feature;
 #[path = "../../common/link.rs"]
-mod link;
+pub mod link;
 #[path = "../../common/module.rs"]
-mod module;
+pub mod module;
 #[path = "../../common/register.rs"]
-mod register;
+pub mod register;
 #[path = "../../common/verify.rs"]
-mod verify;
+pub mod verify;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use bytecode::Unit;
 use module::{Form, Import, Key, Registry};

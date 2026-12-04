@@ -6,10 +6,6 @@
 //! gives the same answers, on every declared target.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -18,20 +14,20 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/probe.rs"]
-mod probe;
+pub mod probe;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use value::{
     bitwise_and, bitwise_not, bitwise_or, bitwise_xor, compare_numbers, is_integral, number_equals,
@@ -65,7 +61,7 @@ fn number_of(text: &[u8]) -> f64 {
 
 #[allow(
     clippy::match_same_arms,
-    reason = "each case is an independent assertion and merging arms would hide which one failed"
+    reason = "each tagged-value and numeric-coercion case is its own numbered assertion, so a failure names the case; arms merged because their bodies coincide would hide which one failed"
 )]
 fn run_case(case: u16) -> bool {
     match case {

@@ -25,10 +25,6 @@
 //! how correct it is.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -37,30 +33,30 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/arena.rs"]
-mod arena;
+pub mod arena;
 #[path = "../../common/diagnostic.rs"]
-mod diagnostic;
+pub mod diagnostic;
 #[path = "../../common/lex.rs"]
-mod lex;
+pub mod lex;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/parse.rs"]
-mod parse;
+pub mod parse;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/source.rs"]
-mod source;
+pub mod source;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/unicode_id.rs"]
-mod unicode_id;
+pub mod unicode_id;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use arena::{Arena, Node};
 use lex::{Goal, Keyword, Lexer, Punctuator, TokenKind};

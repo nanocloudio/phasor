@@ -15,5 +15,15 @@ direction    = "output"
 content_type = "OctetStream"
 buffer_size  = 512
 
+# The time, fed in rather than read (`source: frame`): FMP `clock.time`
+# messages, each a u64 LE count of microseconds. Unwired, and unused by the
+# other sources.
+[[ports]]
+name         = "time_in"
+index        = 1
+direction    = "input"
+content_type = "FmpMessage"
+required     = false
+
 [observability]
 exempt = "adapter whose evidence is the completions it emits"

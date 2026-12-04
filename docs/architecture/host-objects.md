@@ -119,6 +119,14 @@ refused whole, not cut. This is the "snapshot" binding form of Prism's D20
 rule 6, and it is the shape of Prism's model contract (state copied into a
 fixed store at a commit).
 
+A host in the same module commits a record directly. An adapter elsewhere in
+the graph supplies one to the isolate instead: the snapshot members of an
+interface the deployment declares (`declare`) take their number and record
+from frames on the isolate's `snapshot_in`, which the isolate commits only
+between turns (`docs/reference/capability-register.md`, "Declared
+interfaces"). That is the form Prism's model host uses, with no host object
+and nothing resident.
+
 ## 5. The spike
 
 `phasor_dom_probe` compiles a program and runs it on `agent::fresh` and
@@ -129,12 +137,14 @@ order, a block is as tall as its lines and as wide as its widest line, and a
 byte of text is 8 px. It exposes `document.createElement`, `document.body`,
 `appendChild`, `textContent` (get and set), `getBoundingClientRect` (forced
 layout: the tree is laid out inside the native if it is dirty), `firstChild`,
-`lastChild`, `parentNode`, `tagName` and `addEventListener("click", f)`.
+`lastChild`, `parentNode`, `tagName`, `removeChild`, `insertBefore` (and
+`appendChild` of an attached node, which moves it), `addEventListener` and
+`removeEventListener`, and `click()`.
 
-The fixture opens three collections, each spread over 107 to 125 module
+The fixture opens six collections, each spread over some 110 to 130 module
 steps (one 512-unit slice per step), calls program functions between them,
-and dispatches one synthetic click as a job. The lane compares every line but
-the `measure` ones exactly:
+and dispatches clicks as jobs. The lane compares every line but the `measure`
+ones exactly:
 
 ```
 b 0,32,16,16
@@ -158,7 +168,23 @@ phase3 kept 0,48,16,16
 collection 3
 dead:
 live 5
-stale 5 of 5                (every drained handle refused afterwards)
+removed true true true      (removeChild answers the child and detaches it)
+listener first              (several listeners, in the order added;
+listener second              a duplicate is ignored, a removed one not called)
+reported boom               (a listener that throws is reported...
+listener after boom          ...and the next one still runs)
+collection 4
+dead: gone                  (the removed child, at the next collection)
+live 10                     (WeakRef and WeakMap targets held: strong)
+collection 5 with a call queued
+dead:
+live 10
+move true true true         (the move ran after the collection closed)
+collection 6
+dead:
+live 10
+phase6 m moved true weak    (the moved subtree, and the WeakRef's target)
+stale 6 of 6                (every drained handle refused afterwards)
 phasor-dom-probe: done
 ```
 
@@ -257,8 +283,44 @@ belong to the browser-class tier's own contract, admitted by its `script`
 capability. Experiment B adds the condition under which a smaller profile may
 admit them too: a stated node capacity and a measured per-node layout cost.
 
-Not yet done: listener lists beyond one (the host value is one value; a list
-is an array in it), `removeChild` and moving a node (both are edge changes
-and follow the same rules), a listener that throws (it ends the task, as an
-unhandled rejection does; a browser reports it and goes on), and weak
-references (still strong).
+## 9. Finished since
+
+What §8 listed as not yet done (Prism's P-3):
+
+- **Several listeners.** The machine keeps an embedder's list in an object's
+  host value (`Vm::list_append`, `list_remove`, `list_matching`): entries in
+  the order they were added, each a plain object, so the list lives exactly
+  as long as the object and the collector traces it as it traces any
+  property. Adding the same listener under the same type twice keeps one, as
+  `addEventListener` does. Delivery reads the list before any listener runs,
+  so one added or removed during an event changes the next delivery.
+- **Removing and moving a node.** Both are edge changes in the embedder's own
+  tree, and no edge changes while a collection is open, because no program
+  code runs while one is: a collection either finishes inside the call that
+  began it or is finished first, at the start of the next step, before any
+  job (`run_jobs`, the isolate's `advance`). A native, which runs only from
+  program code, therefore never changes an edge the collector is walking,
+  and no write barrier is needed. What an embedder must not do is change its
+  tree from outside program code while a collection is open; the fixture's
+  `CollectThenCall` stage queues a move as a collection opens, and the move
+  runs after it closes.
+- **A listener that throws.** `enqueue_call` queues a task job
+  (`JobKind::Task`): a throw ends that job only and goes to the embedder's
+  `HostAttach::report`, and the jobs after it still run -- HTML's "report the
+  exception". A host prints it in order with the program's output
+  (`Vm::print_bytes`).
+- **Weak references are strong.** `WeakRef`, `WeakMap` and `WeakSet` hold
+  their targets as ordinary references, host objects included:
+  `deref()` always answers the target, and a weak-map key keeps its entry
+  and its host object alive (`live 10` above). `FinalizationRegistry` is not
+  provided. A profile states this as the contract rather than promising
+  weakness the collector does not implement.
+
+One rule the language sets, which a test of reachability has to respect: a
+closure's environment holds every binding of the function that made it, so a
+node a function made is reachable for as long as any closure that function
+made is. The fixture removes its child in a function that makes none.
+
+Not measured: the probe's forced layout on the RP2350. The fixture holds a
+256-entry registry and the whole front end in its state, which a Pico's
+arena does not; a cut-down fixture would be needed for that number.

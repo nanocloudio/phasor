@@ -1,10 +1,6 @@
 //! On-graph conformance probe for module identity, resolution, and linking.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -13,20 +9,20 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/link.rs"]
-mod link;
+pub mod link;
 #[path = "../../common/module.rs"]
-mod module;
+pub mod module;
 #[path = "../../common/probe.rs"]
-mod probe;
+pub mod probe;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use module::{Form, Import, Key, Record, Registry, Rejection, Status, MAX_CLOSURE};
 
@@ -49,7 +45,7 @@ fn key(name: &[u8]) -> Key {
 
 #[allow(
     clippy::match_same_arms,
-    reason = "each case is an independent assertion and merging arms would hide which one failed"
+    reason = "each module identity, resolution and linking case is its own numbered assertion, so a failure names the case; arms merged because their bodies coincide would hide which one failed"
 )]
 fn run_case(storage: &mut Storage, case: u16) -> bool {
     let mut registry = Registry::new(&mut storage.records, &mut storage.imports);

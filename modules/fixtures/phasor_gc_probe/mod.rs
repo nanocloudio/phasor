@@ -1,10 +1,6 @@
 //! On-graph conformance probe for the bounded heap and its collection slices.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -13,61 +9,59 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/dtoa.rs"]
-mod dtoa;
+pub mod dtoa;
 #[path = "../../common/env.rs"]
-mod env;
+pub mod env;
 #[path = "../../common/gc.rs"]
-mod gc;
+pub mod gc;
 #[path = "../../common/heap.rs"]
-mod heap;
+pub mod heap;
 #[path = "../../common/job.rs"]
-mod job;
+pub mod job;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/object.rs"]
-mod object;
+pub mod object;
 #[path = "../../common/policy.rs"]
-mod policy;
+pub mod policy;
 #[path = "../../common/probe.rs"]
-mod probe;
+pub mod probe;
 #[path = "../../common/promise.rs"]
-mod promise;
+pub mod promise;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/string.rs"]
-mod string;
+pub mod string;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use heap::{Heap, HeapError, Phase, Slot};
 use object::{attribute, Descriptor, Lookup};
 use policy::{Outcome, Policy, State};
 use string::Key;
-use value::{Handle, Value};
+use value::Value;
 
 const CASE_COUNT: u16 = 16;
 const ARENA_BYTES: usize = 16 * 1024;
 const SLOT_COUNT: usize = 256;
 const WORKLIST: usize = 128;
-const ROOT_COUNT: usize = 64;
 
 struct Storage {
     arena: [u8; ARENA_BYTES],
     slots: [Slot; SLOT_COUNT],
     worklist: [u32; WORKLIST],
-    roots: [Handle; ROOT_COUNT],
 }
 
 #[allow(
     clippy::match_same_arms,
-    reason = "each case is an independent assertion and merging arms would hide which one failed"
+    reason = "each heap and collection-slice case is its own numbered assertion, so a failure names the case; arms merged because their bodies coincide would hide which one failed"
 )]
 fn run_case(storage: &mut Storage, case: u16) -> bool {
     let mut heap = Heap::with_worklist(

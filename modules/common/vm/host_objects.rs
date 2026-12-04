@@ -25,6 +25,11 @@ use crate::realm::Entry;
 pub type HostFn =
     fn(*mut c_void, &mut Vm<'_, '_, '_, '_>, u32, Value, &[Value]) -> Result<Value, Completion>;
 
+/// What an embedder is told when a function it delivered an event to throws:
+/// its context, the machine, and what was thrown. It may read the value --
+/// the message a console prints -- and must not run program code.
+pub type ReportFn = fn(*mut c_void, &mut Vm<'_, '_, '_, '_>, Value);
+
 /// What a host attaches for host objects.
 ///
 /// The registry is held by value: it is two borrowed slices, so the
@@ -38,6 +43,9 @@ pub struct HostAttach<'a> {
     /// The embedder's edges; `None` for an embedder whose entries keep
     /// nothing alive but themselves.
     pub trace: Option<TraceFn>,
+    /// Where an event listener's throw is reported; `None` drops it. Either
+    /// way the throw ends that listener's job only.
+    pub report: Option<ReportFn>,
 }
 
 impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
@@ -164,14 +172,15 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
 
     /// Queue a call of `function` with one argument, to run as a job on this
     /// or a later turn: how an embedder delivers an event without running
-    /// program code inside its own step. What the function throws ends the
-    /// task, as an unhandled rejection does.
+    /// program code inside its own step. What the function throws ends that
+    /// job only: it goes to the embedder's `report`, and the jobs after it
+    /// still run, as a browser reports a listener's exception and goes on.
     pub fn enqueue_call(&mut self, function: Value, argument: Value) -> Result<(), Completion> {
         if !self.is_callable_value(function) {
             return Err(self.throw_type_error());
         }
         let job = Job {
-            kind: JobKind::Reaction,
+            kind: JobKind::Task,
             target: function,
             argument,
             derived: Value::UNDEFINED,
@@ -236,6 +245,121 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
             index += 1;
         }
         Ok(units as usize)
+    }
+
+    /// An own data property under an ASCII name, or `undefined`: what an
+    /// embedder reads back from the objects it built.
+    pub fn read(&mut self, target: Value, name: &[u8]) -> Result<Value, Completion> {
+        if !target.is_object() {
+            return Ok(Value::UNDEFINED);
+        }
+        let key = self.ascii_key(name)?;
+        match object::get_own_property(self.heap, target.as_handle(), key) {
+            Ok(Some(descriptor)) if descriptor.kind == object::DescriptorKind::Data => {
+                Ok(descriptor.value)
+            }
+            Ok(_) => Ok(Value::UNDEFINED),
+            Err(_) => Err(Completion::HEAP_EXHAUSTED),
+        }
+    }
+
+    // A list an embedder keeps in an object's host value: entries in the
+    // order they were added, each a plain object `{ kind, value, next }`.
+    // Event listeners are one: several per object and type, called in the
+    // order they were registered. It lives on the object, so it lives
+    // exactly as long as the object is reachable, and the collector traces it
+    // as it traces any property.
+
+    /// Whether `entry`'s kind reads as `kind`.
+    fn entry_kind_is(&mut self, entry: Value, kind: &[u8]) -> Result<bool, Completion> {
+        let held = self.read(entry, b"kind")?;
+        let mut bytes = [0u8; 32];
+        let length = self.text_bytes(held, &mut bytes)?;
+        Ok(bytes.get(..length) == Some(kind))
+    }
+
+    /// Add `value` under `kind` at the end of `object`'s list, unless the
+    /// same value is already there under that kind (as `addEventListener`
+    /// ignores a listener added twice). Answers whether it was added.
+    pub fn list_append(
+        &mut self,
+        object: Value,
+        kind: &[u8],
+        value: Value,
+    ) -> Result<bool, Completion> {
+        let mut last = Value::UNDEFINED;
+        let mut entry = self.host_value(object);
+        while entry.is_object() {
+            if self.entry_kind_is(entry, kind)?
+                && crate::value::same_value(self.read(entry, b"value")?, value)
+            {
+                return Ok(false);
+            }
+            last = entry;
+            entry = self.read(entry, b"next")?;
+        }
+        let added = self.new_object()?;
+        let text = self.new_text(kind)?;
+        self.put(added, b"kind", text)?;
+        self.put(added, b"value", value)?;
+        if last.is_object() {
+            self.put(last, b"next", added)?;
+        } else {
+            self.set_host_value(object, added)?;
+        }
+        Ok(true)
+    }
+
+    /// Take `value` under `kind` out of `object`'s list. Answers whether it
+    /// was there.
+    pub fn list_remove(
+        &mut self,
+        object: Value,
+        kind: &[u8],
+        value: Value,
+    ) -> Result<bool, Completion> {
+        let mut previous = Value::UNDEFINED;
+        let mut entry = self.host_value(object);
+        while entry.is_object() {
+            let next = self.read(entry, b"next")?;
+            if self.entry_kind_is(entry, kind)?
+                && crate::value::same_value(self.read(entry, b"value")?, value)
+            {
+                if previous.is_object() {
+                    self.put(previous, b"next", next)?;
+                } else {
+                    self.set_host_value(object, next)?;
+                }
+                return Ok(true);
+            }
+            previous = entry;
+            entry = next;
+        }
+        Ok(false)
+    }
+
+    /// The values under `kind` in `object`'s list, in order, into `out`:
+    /// answers how many. Taken before any is called, so a listener added or
+    /// removed while an event is delivered changes the next delivery, not
+    /// this one.
+    pub fn list_matching(
+        &mut self,
+        object: Value,
+        kind: &[u8],
+        out: &mut [Value],
+    ) -> Result<usize, Completion> {
+        let mut count = 0usize;
+        let mut entry = self.host_value(object);
+        while entry.is_object() && count < out.len() {
+            if self.entry_kind_is(entry, kind)? {
+                if let Some(slot) = out.get_mut(count) {
+                    *slot = self.read(entry, b"value")?;
+                    count += 1;
+                }
+            }
+            entry = self.read(entry, b"next")?;
+        }
+        Ok(count)
     }
 
     /// A `TypeError`, thrown.

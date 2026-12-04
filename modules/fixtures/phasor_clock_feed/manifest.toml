@@ -1,0 +1,14 @@
+version          = "0.0.1"
+hardware_targets = ["bcm2712", "wasm", "rp2350", "linux"]
+
+# A fed clock for tests: FMP `clock.time` messages, each a u64 LE count of
+# microseconds, from the `times` parameter, `every` steps apart. What
+# `phasor_time`'s `source: frame` reads on `time_in`, as a document engine's
+# ticker sends it.
+[[ports]]
+name         = "clock_out"
+direction    = "output"
+content_type = "FmpMessage"
+
+[observability]
+exempt = "fixture whose evidence is the times it feeds"

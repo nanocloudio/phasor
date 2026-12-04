@@ -20,6 +20,11 @@ pub enum JobKind {
     /// promise that adopted it. A promise resolved with another promise waits
     /// for that one rather than holding it as a value.
     Adopt = 2,
+    /// Call a function an embedder delivered an event to (`enqueue_call`),
+    /// with one argument. A throw ends this job only: it is reported to the
+    /// embedder, and the next job and the next task still run, which is
+    /// HTML's "report the exception" for an event listener.
+    Task = 3,
 }
 
 /// One queued job.

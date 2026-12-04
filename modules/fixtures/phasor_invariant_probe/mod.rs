@@ -7,10 +7,6 @@
 //! budget ends the run rather than overrunning it.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -19,93 +15,93 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/arena.rs"]
-mod arena;
+pub mod arena;
 #[path = "../../common/bigint.rs"]
-mod bigint;
+pub mod bigint;
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/bytecode.rs"]
-mod bytecode;
+pub mod bytecode;
 #[path = "../../common/diagnostic.rs"]
-mod diagnostic;
+pub mod diagnostic;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/dtoa.rs"]
-mod dtoa;
+pub mod dtoa;
 #[path = "../../common/emit.rs"]
-mod emit;
+pub mod emit;
 #[path = "../../common/env.rs"]
-mod env;
+pub mod env;
 #[path = "../../common/evalsite.rs"]
-mod evalsite;
+pub mod evalsite;
 #[path = "../../common/feature.rs"]
-mod feature;
+pub mod feature;
 #[path = "../../common/gc.rs"]
-mod gc;
+pub mod gc;
 #[path = "../../common/heap.rs"]
-mod heap;
+pub mod heap;
 #[path = "../../common/host_object.rs"]
-mod host_object;
+pub mod host_object;
 #[path = "../../common/job.rs"]
-mod job;
+pub mod job;
 #[path = "../../common/lex.rs"]
-mod lex;
+pub mod lex;
 #[path = "../../common/lower.rs"]
 #[macro_use]
-mod lower;
+pub mod lower;
 #[path = "../../common/frontend.rs"]
 #[macro_use]
-mod frontend;
+pub mod frontend;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/object.rs"]
-mod object;
+pub mod object;
 #[path = "../../common/parse.rs"]
-mod parse;
+pub mod parse;
 #[path = "../../common/policy.rs"]
-mod policy;
+pub mod policy;
 #[path = "../../common/probe.rs"]
-mod probe;
+pub mod probe;
 #[path = "../../common/promise.rs"]
-mod promise;
+pub mod promise;
 #[path = "../../common/realm.rs"]
-mod realm;
+pub mod realm;
 #[path = "../../common/regexp.rs"]
-mod regexp;
+pub mod regexp;
 #[path = "../../common/replay.rs"]
-mod replay;
+pub mod replay;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/source.rs"]
-mod source;
+pub mod source;
 #[path = "../../common/string.rs"]
-mod string;
+pub mod string;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/unicode_id.rs"]
-mod unicode_id;
+pub mod unicode_id;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/vectors.rs"]
-mod vectors;
+pub mod vectors;
 #[path = "../../common/verify.rs"]
-mod verify;
+pub mod verify;
 #[path = "../../common/vm.rs"]
-mod vm;
+pub mod vm;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use arena::Node;
 use bytecode::{Constant, ExceptionRegion, ExportRecord, Function, ImportRecord, Unit};
 use emit::Patch;
 use heap::{Heap, Slot};
 use lower::{Binding as LexicalBinding, Pending as PendingFunction, Scope};
-use policy::{Outcome, Policy};
+use policy::Outcome;
 use regexp::Choice;
-use replay::{digest_outcome, Profile, Recording};
+use replay::digest_outcome;
 use source::{Limits, LineStart};
 use string::Atoms;
 use value::{Handle, Value};
@@ -187,92 +183,6 @@ struct Storage {
     handles: [Handle; ATOM_HANDLES],
     frames: [Frame; FRAME_COUNT],
     registers: [Value; REGISTER_COUNT],
-}
-
-/// Compile `source` and run it, returning the recording of the run.
-///
-/// `arena_bytes` and `slice` are deliberately variable: they change when
-/// collection happens and how often the task yields, and neither may change
-/// what the program produces.
-fn record_run(
-    storage: &mut Storage,
-    source: &[u8],
-    arena_bytes: usize,
-    slice: u64,
-) -> Option<Recording> {
-    let length = {
-        let mut front = frontend_storage!(storage);
-        let goal = frontend::Goal::Script;
-        frontend::compile(source, goal, Limits::CEILING, FUEL, &mut front)
-            .ok()
-            .map(|compiled| compiled.length)?
-    };
-
-    let bytes = storage.image.get(..length)?;
-    let unit = Unit::parse(bytes).ok()?;
-    let policy = Policy {
-        heap_bytes: u32::try_from(arena_bytes).unwrap_or(0),
-        ..Policy::MODEST
-    };
-    let mut recording = Recording::new(Profile::Deterministic, unit.logical_digest(), &policy);
-
-    let arena = storage.arena.get_mut(..arena_bytes)?;
-    let mut heap = Heap::with_worklist(arena, &mut storage.slots, &mut storage.worklist);
-    let mut atoms = Atoms::new(&mut storage.entries, &mut storage.handles);
-    let realm = realm::create(&mut heap, &mut atoms).ok()?;
-    let mut machine = Vm::new(
-        &unit,
-        &mut heap,
-        &mut atoms,
-        &mut storage.frames,
-        &mut storage.registers,
-        realm,
-        STEPS,
-    );
-    machine.attach_regexp(
-        &mut storage.choices,
-        &mut storage.undo,
-        &mut storage.subject,
-    );
-    machine.start().ok()?;
-    let completion = loop {
-        match machine.resume(slice) {
-            Progress::Running => {}
-            Progress::Finished(completion) => break completion,
-        }
-    };
-
-    let mut units = [0u16; 64];
-    let mut written = 0usize;
-    if let Completion::Value(value) | Completion::Throw(value) = completion {
-        if let Ok(text) = machine.display(value) {
-            let length = string::length(machine.heap(), text).unwrap_or(0) as usize;
-            if length <= units.len() {
-                written =
-                    string::copy_units(machine.heap(), text, &mut units[..length]).unwrap_or(0);
-            }
-        }
-    }
-    recording.finish(digest_outcome(
-        completion.outcome(),
-        units.get(..written).unwrap_or(&[]),
-    ));
-    Some(recording)
-}
-
-/// Whether the same source produces the same outcome under two different heap
-/// and slice configurations.
-fn agrees(storage: &mut Storage, source: &[u8]) -> bool {
-    let Some(wide) = record_run(storage, source, ARENA_BYTES, u64::MAX) else {
-        return false;
-    };
-    let Some(narrow) = record_run(storage, source, ARENA_BYTES / 4, 3) else {
-        return false;
-    };
-    let Some(again) = record_run(storage, source, ARENA_BYTES, u64::MAX) else {
-        return false;
-    };
-    wide.outcome() == narrow.outcome() && wide.reproduces(&again)
 }
 
 /// What one run produced, and what it cost.
@@ -403,7 +313,7 @@ fn holds_for(storage: &mut Storage, source: &[u8]) -> bool {
 
 #[allow(
     clippy::match_same_arms,
-    reason = "each case is an independent assertion and merging arms would hide which one failed"
+    reason = "each isolate-invariant check over one conformance vector is its own numbered assertion, so a failure names the case; arms merged because their bodies coincide would hide which one failed"
 )]
 fn run_case(storage: &mut Storage, case: u16) -> bool {
     let first = case as usize * PER_CASE;

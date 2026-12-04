@@ -5,10 +5,6 @@
 //! the module ABI and the target compilation rather than a host harness.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -17,32 +13,32 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/arena.rs"]
-mod arena;
+pub mod arena;
 #[path = "../../common/diagnostic.rs"]
-mod diagnostic;
+pub mod diagnostic;
 #[path = "../../common/lex.rs"]
-mod lex;
+pub mod lex;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/parse.rs"]
-mod parse;
+pub mod parse;
 #[path = "../../common/probe.rs"]
-mod probe;
+pub mod probe;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/source.rs"]
-mod source;
+pub mod source;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/unicode_id.rs"]
-mod unicode_id;
+pub mod unicode_id;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use arena::{binary_operator as binop, declaration, flag, property_key, unary_operator as unop};
 use arena::{Arena, Node, NodeKind};
@@ -67,21 +63,6 @@ struct Storage {
     numbers: [f64; NUMBER_CAPACITY],
     scratch: [u32; SCRATCH_CAPACITY],
     starts: [LineStart; LINE_CAPACITY],
-}
-
-impl Storage {
-    const fn new() -> Self {
-        Self {
-            nodes: [Node::new(NodeKind::Null, 0, 0); NODE_CAPACITY],
-            lists: [0; LIST_CAPACITY],
-            numbers: [0.0; NUMBER_CAPACITY],
-            scratch: [0; SCRATCH_CAPACITY],
-            starts: [LineStart {
-                byte: 0,
-                units_before: 0,
-            }; LINE_CAPACITY],
-        }
-    }
 }
 
 /// Parse `source` and hand the tree to `check`, which returns whether the shape
@@ -184,7 +165,7 @@ impl Tree<'_, '_> {
 
 #[allow(
     clippy::match_same_arms,
-    reason = "each case is an independent assertion and merging arms would hide which one failed"
+    reason = "each parser and syntax-arena case is its own numbered assertion, so a failure names the case; arms merged because their bodies coincide would hide which one failed"
 )]
 fn run_case(storage: &mut Storage, case: u16) -> bool {
     let limits = Limits::CEILING;

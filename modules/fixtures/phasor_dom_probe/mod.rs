@@ -14,10 +14,6 @@
 //! compares exactly, and then `measure` lines, which it does not.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use core::ffi::c_void;
 
@@ -28,87 +24,87 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/agent.rs"]
 #[macro_use]
-mod agent;
+pub mod agent;
 #[path = "../../common/arena.rs"]
-mod arena;
+pub mod arena;
 #[path = "../../common/bigint.rs"]
-mod bigint;
+pub mod bigint;
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/bytecode.rs"]
-mod bytecode;
+pub mod bytecode;
 #[path = "../../common/capability.rs"]
-mod capability;
+pub mod capability;
 #[path = "../../common/diagnostic.rs"]
-mod diagnostic;
+pub mod diagnostic;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/dtoa.rs"]
-mod dtoa;
+pub mod dtoa;
 #[path = "../../common/emit.rs"]
-mod emit;
+pub mod emit;
 #[path = "../../common/env.rs"]
-mod env;
+pub mod env;
 #[path = "../../common/evalsite.rs"]
-mod evalsite;
+pub mod evalsite;
 #[path = "../../common/feature.rs"]
-mod feature;
+pub mod feature;
 #[path = "../../common/gc.rs"]
-mod gc;
+pub mod gc;
 #[path = "../../common/heap.rs"]
-mod heap;
+pub mod heap;
 #[path = "../../common/host_object.rs"]
-mod host_object;
+pub mod host_object;
 #[path = "../../common/job.rs"]
-mod job;
+pub mod job;
 #[path = "../../common/lex.rs"]
-mod lex;
+pub mod lex;
 #[path = "../../common/register.rs"]
-mod register;
+pub mod register;
 #[path = "../../common/lower.rs"]
 #[macro_use]
-mod lower;
+pub mod lower;
 #[path = "../../common/frontend.rs"]
 #[macro_use]
-mod frontend;
+pub mod frontend;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/object.rs"]
-mod object;
+pub mod object;
 #[path = "../../common/parse.rs"]
-mod parse;
+pub mod parse;
 #[path = "../../common/policy.rs"]
-mod policy;
+pub mod policy;
 #[path = "../../common/probe.rs"]
-mod probe;
+pub mod probe;
 #[path = "../../common/promise.rs"]
-mod promise;
+pub mod promise;
 #[path = "../../common/realm.rs"]
-mod realm;
+pub mod realm;
 #[path = "../../common/regexp.rs"]
-mod regexp;
+pub mod regexp;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/source.rs"]
-mod source;
+pub mod source;
 #[path = "../../common/string.rs"]
-mod string;
+pub mod string;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/unicode_id.rs"]
-mod unicode_id;
+pub mod unicode_id;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/verify.rs"]
-mod verify;
+pub mod verify;
 #[path = "../../common/vm.rs"]
-mod vm;
+pub mod vm;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use arena::Node;
 use binding::{Binding, CallRecord, Pending};
@@ -193,6 +189,48 @@ function measure(n) {
     box.textContent = k % 2 ? "a" : "bb";
     box.getBoundingClientRect();
   }
+}
+let moving = null;
+// Its own function: a node a closure's environment holds is reachable, as
+// the language says, so the removed one is made where no closure is.
+function removeOne(t) {
+  const gone = document.createElement("gone");
+  body.appendChild(gone);
+  print("removed " + (body.removeChild(gone) === gone) + " " + (gone.parentNode === null) + " " + (body.lastChild === t));
+}
+function phase4() {
+  const t = document.createElement("t");
+  body.appendChild(t);
+  const first = function () { print("listener first"); };
+  const third = function () { print("listener third"); };
+  t.addEventListener("click", first);
+  t.addEventListener("click", function () { print("listener second"); });
+  t.addEventListener("click", first);
+  t.addEventListener("click", third);
+  t.removeEventListener("click", third);
+  t.addEventListener("click", function () { throw new Error("boom"); });
+  t.addEventListener("click", function () { print("listener after boom"); });
+  t.click();
+  removeOne(t);
+  globalThis.weak = new WeakRef(document.createElement("weak"));
+  globalThis.weakMap = new WeakMap();
+  weakMap.set(document.createElement("wkey"), 1);
+  const m = document.createElement("m");
+  const inner = document.createElement("mi");
+  inner.mark = "moved";
+  m.appendChild(inner);
+  t.appendChild(m);
+  moving = m;
+}
+function move() {
+  const target = document.body.firstChild;
+  target.insertBefore(moving, target.firstChild);
+  print("move " + (moving.parentNode === target) + " " + (target.firstChild === moving) + " " + (document.body.lastChild.firstChild === null));
+  moving = null;
+}
+function phase6() {
+  const m = document.body.firstChild.firstChild;
+  print("phase6 " + m.tagName + " " + m.firstChild.mark + " " + (weak.deref() !== undefined) + " " + weak.deref().tagName);
 }
 function spin(n) {
   let s = 0;
@@ -281,7 +319,11 @@ mod id {
     pub const PARENT: u32 = 9;
     pub const TAG: u32 = 10;
     pub const LAYOUTS: u32 = 11;
-    pub const NO_SET: u32 = 12;
+    // 12 is unassigned.
+    pub const UNLISTEN: u32 = 13;
+    pub const REMOVE_CHILD: u32 = 14;
+    pub const INSERT_BEFORE: u32 = 15;
+    pub const CLICK: u32 = 16;
 }
 
 /// One node of the toy document. Its token in the registry is its index.
@@ -380,11 +422,110 @@ impl Document {
         false
     }
 
+    /// Take `child` out of its parent's children: an edge change, made
+    /// only while no collection is open (no native runs during one).
+    fn detach(&mut self, child: usize) -> bool {
+        let Some(parent) = self.nodes.get(child).map(|node| node.parent) else {
+            return false;
+        };
+        if parent == NONE {
+            return true;
+        }
+        let (Ok(child16), parent) = (u16::try_from(child), usize::from(parent)) else {
+            return false;
+        };
+        let next = self.nodes.get(child).map_or(NONE, |node| node.next);
+        let mut previous = NONE;
+        let mut at = self.nodes.get(parent).map_or(NONE, |node| node.first);
+        while at != NONE && at != child16 {
+            previous = at;
+            at = self
+                .nodes
+                .get(usize::from(at))
+                .map_or(NONE, |node| node.next);
+        }
+        if at == NONE {
+            return false;
+        }
+        if previous == NONE {
+            if let Some(node) = self.nodes.get_mut(parent) {
+                node.first = next;
+            }
+        } else if let Some(node) = self.nodes.get_mut(usize::from(previous)) {
+            node.next = next;
+        }
+        if let Some(node) = self.nodes.get_mut(parent) {
+            if node.last == child16 {
+                node.last = previous;
+            }
+        }
+        if let Some(node) = self.nodes.get_mut(child) {
+            node.parent = NONE;
+            node.next = NONE;
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Put `child` under `parent` before `reference`, or last when there is
+    /// none. An attached `child` is moved: taken from where it was first.
+    fn insert_before(&mut self, parent: usize, child: usize, reference: Option<usize>) -> bool {
+        if child == DOCUMENT || child == BODY || self.contains(child, parent) {
+            return false;
+        }
+        let Some(reference) = reference else {
+            return self.append(parent, child);
+        };
+        if reference == child {
+            return true;
+        }
+        if self
+            .nodes
+            .get(reference)
+            .is_none_or(|node| usize::from(node.parent) != parent)
+        {
+            return false;
+        }
+        if !self.detach(child) {
+            return false;
+        }
+        let (Ok(child16), Ok(parent16), Ok(reference16)) = (
+            u16::try_from(child),
+            u16::try_from(parent),
+            u16::try_from(reference),
+        ) else {
+            return false;
+        };
+        let mut previous = NONE;
+        let mut at = self.nodes.get(parent).map_or(NONE, |node| node.first);
+        while at != NONE && at != reference16 {
+            previous = at;
+            at = self
+                .nodes
+                .get(usize::from(at))
+                .map_or(NONE, |node| node.next);
+        }
+        if previous == NONE {
+            if let Some(node) = self.nodes.get_mut(parent) {
+                node.first = child16;
+            }
+        } else if let Some(node) = self.nodes.get_mut(usize::from(previous)) {
+            node.next = child16;
+        }
+        if let Some(node) = self.nodes.get_mut(child) {
+            node.parent = parent16;
+            node.next = reference16;
+        }
+        self.dirty = true;
+        true
+    }
+
     fn append(&mut self, parent: usize, child: usize) -> bool {
         if child == DOCUMENT || child == BODY || self.contains(child, parent) {
             return false;
         }
-        if self.nodes.get(child).is_none_or(|node| node.parent != NONE) {
+        // An attached node is moved: taken from where it was first.
+        if !self.detach(child) {
             return false;
         }
         let last = match self.nodes.get(parent) {
@@ -536,6 +677,33 @@ fn object_of(
     }
 }
 
+/// Deliver a click to `object`: each of its click listeners, in the order
+/// they were added, as a job of its own, so one that throws ends only
+/// itself. The list is read before any runs.
+fn dispatch_click(machine: &mut Vm<'_, '_, '_, '_>, object: Value) -> Result<usize, Completion> {
+    let mut listeners = [Value::UNDEFINED; 16];
+    let count = machine.list_matching(object, b"click", &mut listeners)?;
+    for listener in listeners.iter().take(count) {
+        let event = machine.new_object()?;
+        let kind = machine.new_text(b"click")?;
+        machine.put(event, b"type", kind)?;
+        machine.put(event, b"target", object)?;
+        machine.enqueue_call(*listener, event)?;
+    }
+    Ok(count)
+}
+
+/// A listener threw: say so, in order with what the program printed, as a
+/// console does, and go on.
+fn document_report(_context: *mut c_void, machine: &mut Vm<'_, '_, '_, '_>, thrown: Value) {
+    let message = machine.read(thrown, b"message").unwrap_or(Value::UNDEFINED);
+    let mut text = [0u8; 64];
+    let length = machine.text_bytes(message, &mut text).unwrap_or(0);
+    machine.print_bytes(b"reported ");
+    machine.print_bytes(text.get(..length).unwrap_or(&[]));
+    machine.print_bytes(b"\n");
+}
+
 /// Every native the document's prototypes carry.
 fn document_call(
     context: *mut c_void,
@@ -631,20 +799,61 @@ fn document_call(
             machine.put(object, b"height", Value::number(f64::from(rect[3])))?;
             Ok(object)
         }
-        id::LISTEN => {
-            let mut kind = [0u8; 8];
+        id::LISTEN | id::UNLISTEN => {
+            let mut kind = [0u8; 16];
             let length = machine.text_bytes(first, &mut kind)?;
             let listener = arguments.get(1).copied().unwrap_or(Value::UNDEFINED);
-            if kind.get(..length) != Some(b"click".as_slice()) || !machine.callable(listener) {
+            if !machine.callable(listener) {
                 return Err(machine.type_error());
             }
-            // The listener lives on the node's object, so it lives exactly
-            // as long as the node is reachable.
-            machine.set_host_value(this, listener)?;
-            if let Some(node) = document.nodes.get_mut(index) {
-                node.listener = true;
+            let kind = kind.get(..length).unwrap_or(&[]);
+            // The listeners live on the node's object, in the order they
+            // were added, so they live exactly as long as the node is
+            // reachable.
+            if native == id::LISTEN {
+                machine.list_append(this, kind, listener)?;
+                if let Some(node) = document.nodes.get_mut(index) {
+                    node.listener = true;
+                }
+            } else {
+                machine.list_remove(this, kind, listener)?;
             }
             Ok(Value::UNDEFINED)
+        }
+        id::CLICK => {
+            dispatch_click(machine, this)?;
+            Ok(Value::UNDEFINED)
+        }
+        id::REMOVE_CHILD => {
+            let Some(child) = node_of(machine, first) else {
+                return Err(machine.type_error());
+            };
+            if document
+                .node(child)
+                .is_none_or(|node| usize::from(node.parent) != index)
+                || !document.detach(child)
+            {
+                return Err(machine.type_error());
+            }
+            Ok(first)
+        }
+        id::INSERT_BEFORE => {
+            let Some(child) = node_of(machine, first) else {
+                return Err(machine.type_error());
+            };
+            let second = arguments.get(1).copied().unwrap_or(Value::NULL);
+            let reference = if second.is_null() || second.is_undefined() {
+                None
+            } else {
+                match node_of(machine, second) {
+                    Some(found) => Some(found),
+                    None => return Err(machine.type_error()),
+                }
+            };
+            if !document.insert_before(index, child, reference) {
+                return Err(machine.type_error());
+            }
+            Ok(first)
         }
         id::FIRST_CHILD => {
             let child = document.node(index).map_or(NONE, |node| node.first);
@@ -676,6 +885,11 @@ enum Stage {
     /// numeric argument.
     Call(u8, u32),
     Click,
+    /// Open a collection and, in the same step, queue a program function:
+    /// the call waits for the collection to close, because no code runs
+    /// while one is open. How an edge change made "during" a collection is
+    /// made after it.
+    CollectThenCall(u8, u8),
     Measure(u32),
     Spin(u32),
     Done,
@@ -692,10 +906,15 @@ fn stage(at: u8) -> Stage {
         4 => Stage::Click,
         5 => Stage::Call(1, 0),
         6 => Stage::Collect(3),
-        7 => Stage::Measure(16),
-        8 => Stage::Measure(48),
-        9 => Stage::Measure(176),
-        10 => Stage::Spin(200_000),
+        7 => Stage::Call(4, 0),
+        8 => Stage::Collect(4),
+        9 => Stage::CollectThenCall(5, 5),
+        10 => Stage::Collect(6),
+        11 => Stage::Call(6, 0),
+        12 => Stage::Measure(16),
+        13 => Stage::Measure(48),
+        14 => Stage::Measure(176),
+        15 => Stage::Spin(200_000),
         _ => Stage::Done,
     }
 }
@@ -707,6 +926,9 @@ const fn function_name(which: u8) -> ([u8; 7], usize) {
         0 => (*b"phase2\0", 6),
         1 => (*b"phase3\0", 6),
         2 => (*b"measure", 7),
+        4 => (*b"phase4\0", 6),
+        5 => (*b"move\0\0\0", 4),
+        6 => (*b"phase6\0", 6),
         _ => (*b"spin\0\0\0", 4),
     }
 }
@@ -871,6 +1093,10 @@ fn set_up(machine: &mut Vm<'_, '_, '_, '_>, document: &mut Document) -> Result<(
         ),
         Entry::Method(b"getBoundingClientRect", HOST_BASE + id::RECT),
         Entry::Method(b"addEventListener", HOST_BASE + id::LISTEN),
+        Entry::Method(b"removeEventListener", HOST_BASE + id::UNLISTEN),
+        Entry::Method(b"removeChild", HOST_BASE + id::REMOVE_CHILD),
+        Entry::Method(b"insertBefore", HOST_BASE + id::INSERT_BEFORE),
+        Entry::Method(b"click", HOST_BASE + id::CLICK),
         Entry::Getter(b"firstChild", HOST_BASE + id::FIRST_CHILD),
         Entry::Getter(b"lastChild", HOST_BASE + id::LAST_CHILD),
         Entry::Getter(b"parentNode", HOST_BASE + id::PARENT),
@@ -1001,6 +1227,7 @@ fn advance(state: &mut State) -> bool {
             context: document.cast::<c_void>(),
             call: document_call,
             trace: Some(document_trace),
+            report: Some(document_report),
         }),
         ..agent::Attachments::NONE
     };
@@ -1184,22 +1411,32 @@ fn drive(
                     .and_then(|index| unsafe { &*document }.nodes.get(index))
                     .map(|node| node.handle);
                 let delivered = target.is_some_and(|handle| {
-                    let Ok(object) = machine.host_object(handle) else {
-                        return false;
-                    };
-                    let listener = machine.host_value(object);
-                    let Ok(event) = machine.new_object() else {
-                        return false;
-                    };
-                    let Ok(kind) = machine.new_text(b"click") else {
-                        return false;
-                    };
-                    machine.put(event, b"type", kind).is_ok()
-                        && machine.put(event, b"target", object).is_ok()
-                        && machine.enqueue_call(listener, event).is_ok()
+                    machine
+                        .host_object(handle)
+                        .and_then(|object| dispatch_click(machine, object))
+                        .is_ok_and(|count| count > 0)
                 });
                 if !delivered {
                     line!(transcript, b"click not delivered");
+                    flow.failed = true;
+                }
+                return;
+            }
+            run_jobs(machine, flow, transcript);
+        }
+        Stage::CollectThenCall(which, function) => {
+            if !flow.begun {
+                let digits = number(u64::from(which), &mut out);
+                line!(
+                    transcript,
+                    b"collection ",
+                    out.get(..digits).unwrap_or(&[]),
+                    b" with a call queued"
+                );
+                // Queued first, then the collection opened: the call cannot
+                // run until it closes.
+                run_call(machine, flow, transcript, function, 0);
+                if !machine.start_collection() {
                     flow.failed = true;
                 }
                 return;

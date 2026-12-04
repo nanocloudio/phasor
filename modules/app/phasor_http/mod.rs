@@ -44,10 +44,6 @@
 //! least idea what the requests mean.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -56,22 +52,22 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 // The records this adapter composes and reads are fluxor's `exchange`
 // contract, already carried by the `abi` mount above. Every provider that
@@ -80,7 +76,7 @@ mod wire;
 // one.
 use abi::contracts::exchange::{
     abort, flag, link, meta_fields, op, outcome, parse_response, write_abort, write_credit,
-    write_request_head, ExchangeId, MetaWriter, Record, RequestHead, HDR, RECORD_MAX,
+    write_request_head, ExchangeId, MetaWriter, Record, RequestHead, HDR, PAYLOAD_MAX, RECORD_MAX,
 };
 use abi::contracts::exchange_http::{self as http, header_lines, meta_from_header_lines, Http};
 // The authority a request names is parsed by the stream contract's own
@@ -784,7 +780,8 @@ fn serve(state: &mut State, record: &CallRecord) {
             resp_credit: BODY_BYTES as u32,
             body,
         };
-        let Some(length) = write_request_head::<Http>(&head, &mut state.outbound) else {
+        let Some(length) = write_request_head::<Http>(&head, PAYLOAD_MAX, &mut state.outbound)
+        else {
             refuse(state, record.request, record.trace, Cause::Malformed);
             return;
         };

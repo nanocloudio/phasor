@@ -2,7 +2,7 @@
 
 #![allow(
     unexpected_cfgs,
-    reason = "the omit flags belong to the variants of the modules that can leave a library area out; a module that declares no variant receives no matching --check-cfg, and for it every flag is absent, which is the whole language"
+    reason = "the intrinsic handles keep a RegExp prototype slot unless omit_regexp, which only a RegExp-less variant declares"
 )]
 
 use super::*;

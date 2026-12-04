@@ -9,7 +9,7 @@
 //! The names are held inline rather than as references: a module image takes no
 //! data relocations, so a table of pointers would not survive loading.
 
-use crate::digest::{Digest, Hasher};
+use crate::digest::{ConstHasher, Digest};
 
 /// Bytes a feature name may take.
 pub const NAME_MAX: usize = 24;
@@ -135,13 +135,24 @@ pub const FEATURES: [Feature; 53] = [
 /// an omitted engine area is refused when it is admitted. Neither is a
 /// different language, so neither is a different digest, and one image is
 /// admitted by every build that can run it.
-pub fn digest() -> Digest {
-    let mut hasher = Hasher::new();
-    hasher.update(b"phasor.features.1");
-    for entry in &FEATURES {
-        hasher.update(&[entry.length]);
-        hasher.update(entry.name());
-        hasher.update(&entry.version.to_le_bytes());
+///
+/// Every compile writes it and every admission checks it, so it is computed
+/// once, by the compiler.
+pub const fn digest() -> Digest {
+    DIGEST
+}
+
+const DIGEST: Digest = {
+    let mut hasher = ConstHasher::new().update(b"phasor.features.1");
+    let mut index = 0usize;
+    while index < FEATURES.len() {
+        let entry = &FEATURES[index];
+        let (name, _) = entry.name.split_at(entry.length as usize);
+        hasher = hasher
+            .update(&[entry.length])
+            .update(name)
+            .update(&entry.version.to_le_bytes());
+        index += 1;
     }
     hasher.finish()
-}
+};

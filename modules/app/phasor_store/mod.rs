@@ -23,14 +23,10 @@
 //! the object surface, because such a store refuses its namespace surface.
 //! Writes such a store decides later are held, and the program's call is
 //! answered once they are decided. A store without roots answers the
-//! presentation `ENOSYS` and is served as before; a graph that names no
+//! presentation `UNKNOWN_OP` and is served as before; a graph that names no
 //! scope presents nothing.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -39,24 +35,24 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/trace.rs"]
-mod trace;
+pub mod trace;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use binding::{
     Answer, CallRecord, Cause, CompletionRecord, Disposition, CALL_FRAME, COMPLETION_FRAME,
@@ -98,19 +94,6 @@ const METHOD_OPEN: u32 = 4;
 /// Reads through a resource rather than by key.
 const METHOD_READ_AT: u32 = 5;
 
-/// The provider's "not yet": the fetch this call needs has not landed. It is
-/// not a failure and must not be answered as one -- the call waits and is
-/// tried again, which is the whole difference between a store that streams
-/// from somewhere and one that only ever reads local memory.
-const EAGAIN: i32 = -11;
-/// A provider whose reads are all taken: the same call may be made again.
-const EBUSY: i32 = -16;
-/// `PRESENT` from a provider with no roots: an unguarded store, served as
-/// before with no grant.
-const ENOSYS: i32 = -38;
-/// `PRESENT` taken and not yet decided, as a write's is.
-const EINPROGRESS: i32 = -36;
-
 /// Longest scope a grant names, as the contract bounds it.
 const SCOPE_BYTES: usize = 255;
 /// Longest capability chain in its text form, `fxcap1.` and base64url.
@@ -119,7 +102,6 @@ const CAPABILITY_TEXT_BYTES: usize = 1375;
 const CHAIN_BYTES: usize = 1027;
 
 /// Where this adapter stands with a provider that admits by grant.
-const STANDING_OPEN: u8 = 0;
 const STANDING_PRESENTING: u8 = 1;
 const STANDING_GRANTED: u8 = 2;
 const STANDING_REFUSED: u8 = 3;
@@ -172,14 +154,6 @@ struct Entry {
     live: bool,
 }
 
-impl Entry {
-    const EMPTY: Self = Self {
-        descriptor: -1,
-        offset: 0,
-        live: false,
-    };
-}
-
 #[repr(C)]
 struct State {
     syscalls: *const SyscallTable,
@@ -225,7 +199,8 @@ struct State {
     /// longer than one parameter entry, so it arrives in pieces appended here.
     capability: [u8; CAPABILITY_TEXT_BYTES],
     capability_length: usize,
-    /// One of the `STANDING_` values, and the grant handle once granted.
+    /// 0 until a chain is presented, then one of the `STANDING_` values; and
+    /// the grant handle once granted.
     standing: u8,
     grant: i32,
 }
@@ -321,15 +296,6 @@ unsafe fn apply_params(state: &mut State, params: *const u8, params_len: usize) 
 use abi::contracts::storage::namespace as ns;
 use abi::contracts::storage::object as obj;
 use abi::contracts::storage::object::{write_answer, WriteAnswer};
-
-/// Write `value` little-endian at `at`, answering where the next field goes.
-fn put_u16(buf: &mut [u8], at: usize, value: u16) -> usize {
-    copy_into(
-        buf.get_mut(at..at + 2).unwrap_or(&mut []),
-        &value.to_le_bytes(),
-    );
-    at + 2
-}
 
 /// The key a program named, under the namespace the graph gave this adapter.
 ///
@@ -435,7 +401,7 @@ fn stand(state: &mut State, syscalls: &SyscallTable) -> bool {
             chain_length.min(chain.len()),
         )
     };
-    if rc == EAGAIN || rc == EINPROGRESS {
+    if rc == answer::RETRY || rc == answer::IN_PROGRESS {
         state.standing = STANDING_PRESENTING;
         return false;
     }
@@ -443,7 +409,7 @@ fn stand(state: &mut State, syscalls: &SyscallTable) -> bool {
         state.grant = rc;
         state.standing = STANDING_GRANTED;
         say(syscalls, b"[store] granted", None);
-    } else if rc == ENOSYS {
+    } else if rc == answer::UNKNOWN_OP {
         // No roots: an unguarded store, which serves `-1` as it always has.
         state.standing = STANDING_GRANTED;
         state.grant = -1;
@@ -459,7 +425,7 @@ fn stand(state: &mut State, syscalls: &SyscallTable) -> bool {
     true
 }
 
-/// One line to the kernel log, with an errno and the provider's reason.
+/// One line to the kernel log, with an answer and the provider's reason.
 fn say(syscalls: &SyscallTable, text: &[u8], detail: Option<(i32, u8)>) {
     let mut line = trace::Line::<64>::new();
     line.text(text);
@@ -712,7 +678,7 @@ fn answer(
             return refuse(record, Cause::Malformed);
         };
         let read = object_range(syscalls, entry.descriptor, entry.offset, out);
-        if read == EAGAIN {
+        if read == answer::RETRY {
             // Not yet. Hold the call and try again next step, rather than
             // telling a program its store failed when it has not.
             state.waiting = Waiting {
@@ -777,10 +743,10 @@ fn answer(
             // A store that looks the key up elsewhere has not got it yet:
             // the open is asked again, and the provider knows it for the
             // same one.
-            if descriptor == EAGAIN {
+            if descriptor == answer::RETRY {
                 return hold_from_payload(state, record);
             }
-            if descriptor == EBUSY {
+            if descriptor == answer::BUSY {
                 return refuse(record, Cause::Busy);
             }
             if descriptor < 0 {
@@ -804,10 +770,10 @@ fn answer(
         }
         METHOD_READ => {
             let descriptor = object_open(state, syscalls, key);
-            if descriptor == EAGAIN {
+            if descriptor == answer::RETRY {
                 return hold_from_payload(state, record);
             }
-            if descriptor == EBUSY {
+            if descriptor == answer::BUSY {
                 return refuse(record, Cause::Busy);
             }
             if descriptor < 0 {
@@ -826,7 +792,7 @@ fn answer(
                 );
             }
             let read = object_range(syscalls, descriptor, 0, out);
-            if read == EAGAIN {
+            if read == answer::RETRY {
                 // Held with its descriptor: closing it here would throw away
                 // the fetch that is already in flight, and the retry would
                 // start a new one.
@@ -1023,7 +989,7 @@ fn answer(
                     page.len(),
                 )
             };
-            if written == EAGAIN {
+            if written == answer::RETRY {
                 return hold_from_payload(state, record);
             }
             if written < 0 {
@@ -1093,7 +1059,7 @@ fn list_granted(
             page.len(),
         )
     };
-    if written == EAGAIN {
+    if written == answer::RETRY {
         return hold_from_payload(state, record);
     }
     if written < 0 {
@@ -1216,7 +1182,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         } else {
             let read = object_range(syscalls, held.descriptor, held.offset, &mut bytes);
-            if read != EAGAIN {
+            if read != answer::RETRY {
                 state.waiting = Waiting::EMPTY;
                 if held.slot == usize::MAX {
                     // A `read` opened this descriptor for itself, so it closes it.

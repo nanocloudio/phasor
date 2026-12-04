@@ -389,10 +389,6 @@ impl<'s, 't> Lexer<'s, 't> {
         self.byte(self.cursor.saturating_add(ahead))
     }
 
-    fn fatal(&self, code: u16) -> Diagnostic {
-        Diagnostic::at(code, Severity::Fatal, self.cursor)
-    }
-
     fn error(&self, code: u16, start: u32) -> Diagnostic {
         Diagnostic::new(
             code,
@@ -872,7 +868,6 @@ impl<'s, 't> Lexer<'s, 't> {
                     let escape_start = self.cursor;
                     self.bump();
                     match self.scan_string_escape(escape_start)? {
-                        Escape::Empty => {}
                         Escape::Units(count) => units = units.saturating_add(count),
                         Escape::LineTerminator => self.begin_line()?,
                     }
@@ -1052,7 +1047,6 @@ impl<'s, 't> Lexer<'s, 't> {
                     let escape_start = self.cursor;
                     self.bump();
                     match self.scan_template_escape(escape_start) {
-                        Ok(Escape::Empty) => {}
                         Ok(Escape::Units(count)) => units = units.saturating_add(count),
                         Ok(Escape::LineTerminator) => self.begin_line()?,
                         Err(diagnostic) if diagnostic.is_fatal() => return Err(diagnostic),
@@ -1559,11 +1553,10 @@ impl<'s, 't> Lexer<'s, 't> {
 
 /// The result of one escape sequence.
 enum Escape {
-    /// A line continuation, which contributes nothing.
-    Empty,
     /// A value contributing this many UTF-16 code units.
     Units(u32),
-    /// A line continuation that also began a new line.
+    /// A line continuation: it contributes no code units, and the line
+    /// terminator it escapes begins a new line.
     LineTerminator,
 }
 

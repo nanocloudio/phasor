@@ -510,6 +510,20 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
         }
     }
 
+    /// Write a host's own bytes to the print sink, in order with what the
+    /// program printed: a reported exception, say. What does not fit is
+    /// dropped whole, as a `print` that does not fit is.
+    pub fn print_bytes(&mut self, bytes: &[u8]) {
+        let Some((sink, length)) = &mut self.print_sink else {
+            return;
+        };
+        let start = **length;
+        if let Some(room) = sink.get_mut(start..start + bytes.len()) {
+            room.copy_from_slice(bytes);
+            **length = start + bytes.len();
+        }
+    }
+
     /// Write one printed string to the attached sink, if any.
     pub(in crate::vm) fn emit_print(&mut self, text: Handle) -> Result<(), Completion> {
         let Some((sink, length)) = &mut self.print_sink else {
@@ -918,6 +932,24 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
                     Ok(_) => Ok(()),
                     Err(Completion::Throw(reason)) => {
                         self.settle(promise, promise::REJECTED, reason)
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            JobKind::Task => {
+                match self.call_value(job.target, Value::UNDEFINED, &[job.argument]) {
+                    Ok(_) => Ok(()),
+                    // A listener's exception is reported and goes no further:
+                    // the next listener and the next task still run.
+                    Err(Completion::Throw(reason)) => {
+                        let report = self
+                            .host
+                            .as_ref()
+                            .and_then(|host| host.report.map(|report| (report, host.context)));
+                        if let Some((report, context)) = report {
+                            report(context, self, reason);
+                        }
+                        Ok(())
                     }
                     Err(other) => Err(other),
                 }
@@ -1429,6 +1461,15 @@ impl<'a, 'u, 'h, 'atoms> Vm<'a, 'u, 'h, 'atoms> {
             Some(out) => out.get(..self.payload_length).unwrap_or(&[]),
             None => &[],
         }
+    }
+
+    /// Commit a snapshot binding's number for the turns that follow: the
+    /// host's side of the snapshot form, read by the program with no call.
+    pub fn commit_snapshot(&mut self, binding: u32, value: f64) -> Result<(), CallError> {
+        self.bindings
+            .as_deref_mut()
+            .ok_or(CallError::NotAdmitted)?
+            .set_snapshot(binding, value)
     }
 
     /// Commit a snapshot binding's record for the turns that follow: the

@@ -96,7 +96,6 @@ impl Lowering<'_, '_, '_, '_> {
                 *slot = Finaliser {
                     node: NONE,
                     context_depth: self.context_depth,
-                    try_depth: self.try_depth,
                     scope: self.scope,
                     iterator,
                     flag: done,

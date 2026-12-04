@@ -11,7 +11,7 @@
 
 #![allow(
     unexpected_cfgs,
-    reason = "the omit flags belong to the variants of the modules that can leave a library area out; a module that declares no variant receives no matching --check-cfg, and for it every flag is absent, which is the whole language"
+    reason = "the interpreter tests omit_json and omit_regexp, flags declared only by the variants that leave JSON or RegExp out; a module with no such variant gets no --check-cfg for them, and for it both are absent: the whole language"
 )]
 
 use core::ffi::c_void;
@@ -79,98 +79,27 @@ mod realms;
 #[path = "vm/regexps.rs"]
 #[cfg(not(feature = "omit_regexp"))]
 mod regexps;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use bigints::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use buffers::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use calls::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use coercion::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use coroutines::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use date::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use eval::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use host::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use iteration::*;
 #[cfg(not(feature = "omit_json"))]
 #[allow(
     unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
+    reason = "the JSON natives' pub(super) helpers, present unless omit_json, which an interpreter build that never runs JSON.parse or stringify leaves unreferenced"
 )]
 use json::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use modules::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use names::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use natives::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use privates::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use properties::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use proxy::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use realms::*;
 #[cfg(not(feature = "omit_regexp"))]
 #[allow(
     unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
+    reason = "the RegExp machinery's pub(super) helpers, present unless omit_regexp, which a build whose programs construct no RegExp leaves unreferenced"
 )]
 use regexps::*;
+#[allow(
+    unused_imports,
+    reason = "the interpreter's child files each export their pub(super) helpers to it; a module built with library areas omitted reaches none of some children's"
+)]
+use {
+    bigints::*, buffers::*, calls::*, coercion::*, coroutines::*, date::*, eval::*, host::*,
+    iteration::*, modules::*, names::*, natives::*, privates::*, properties::*, proxy::*,
+    realms::*,
+};
 
 /// How a suspended frame is being resumed.
 pub mod resume {

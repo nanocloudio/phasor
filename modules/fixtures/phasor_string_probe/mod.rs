@@ -2,10 +2,6 @@
 //! `Number::toString`.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -14,26 +10,26 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/dtoa.rs"]
-mod dtoa;
+pub mod dtoa;
 #[path = "../../common/heap.rs"]
-mod heap;
+pub mod heap;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/probe.rs"]
-mod probe;
+pub mod probe;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/string.rs"]
-mod string;
+pub mod string;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use heap::{CellKind, Heap, HeapError, Slot};
 use string::{array_index, number_to_string, Atoms, Key};
@@ -103,7 +99,7 @@ fn prints(value: f64, text: &[u8]) -> bool {
 
 #[allow(
     clippy::match_same_arms,
-    reason = "each case is an independent assertion and merging arms would hide which one failed"
+    reason = "each string, property-key and Number::toString case is its own numbered assertion, so a failure names the case; arms merged because their bodies coincide would hide which one failed"
 )]
 fn run_case(storage: &mut Storage, case: u16) -> bool {
     let mut heap = Heap::new(&mut storage.arena, &mut storage.slots);

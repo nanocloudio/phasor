@@ -11,10 +11,6 @@
 //! a program makes of a seed is the program's business.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -23,20 +19,20 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use binding::{
     Answer, CallRecord, Cause, CompletionRecord, Disposition, CALL_FRAME, COMPLETION_FRAME,
@@ -73,7 +69,7 @@ fluxor_rt::define_params! {
     State;
 
     1, width, u8, 0, enum { bits32=0, bits53=1 }
-        => |s, d, len| { s.width = p_u8(d, len, 0, 0); };
+        => |s, d, len| { s.width = p_u8(d, len, 0, WIDTH_32); };
     2, quota, u32, 0
         => |s, d, len| { s.quota = p_u32(d, len, 0, 0); };
 }

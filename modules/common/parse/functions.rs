@@ -74,15 +74,6 @@ impl<'s, 't, 'a, 'k> Parser<'s, 't, 'a, 'k> {
 
     /// A function's parameter list and body, from the opening parenthesis:
     /// what a `function` keyword's tail and a method definition share.
-    pub(super) fn parse_function_tail(
-        &mut self,
-        name: u32,
-        start: u32,
-        asynchronous: bool,
-    ) -> Result<u32, Diagnostic> {
-        self.parse_function_tail_of(name, start, asynchronous, false, false)
-    }
-
     pub(super) fn parse_function_tail_of(
         &mut self,
         name: u32,

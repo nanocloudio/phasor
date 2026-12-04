@@ -311,6 +311,56 @@ pub const SNAPSHOT_RECORD_MAX: usize = 256;
 /// The bytes a region spends on its length.
 pub const SNAPSHOT_RECORD_HEADER: usize = 2;
 
+/// Bytes of the frame a snapshot value arrives in, ahead of its record.
+pub const SNAPSHOT_FRAME: usize = 42;
+
+/// A snapshot binding's value as an adapter supplies it across the graph, on
+/// the isolate's `snapshot_in`:
+///
+/// ```text
+/// name    [0..32]   the binding's name: capability::name_of(interface, member)
+/// value   [32..40]  the number the member reads as, an f64's bits, LE
+/// length  [40..42]  the record's length, u16 LE, at most SNAPSHOT_RECORD_MAX
+/// record  then      that many bytes
+/// ```
+///
+/// An adapter sends one whenever its state changes. The isolate takes them
+/// only between turns, so a value never changes while a turn runs, and the
+/// last one sent before a turn is the one that turn reads.
+#[derive(Clone, Copy)]
+pub struct SnapshotFrame {
+    pub name: Digest,
+    pub value: f64,
+    pub length: u16,
+}
+
+impl SnapshotFrame {
+    pub fn encode(&self) -> [u8; SNAPSHOT_FRAME] {
+        let mut out = [0u8; SNAPSHOT_FRAME];
+        out[..32].copy_from_slice(&self.name.0);
+        out[32..40].copy_from_slice(&self.value.to_bits().to_le_bytes());
+        out[40..42].copy_from_slice(&self.length.to_le_bytes());
+        out
+    }
+
+    /// `None` for a frame naming a record longer than any binding holds.
+    pub fn decode(bytes: &[u8; SNAPSHOT_FRAME]) -> Option<Self> {
+        let mut name = [0u8; 32];
+        name.copy_from_slice(&bytes[..32]);
+        let mut bits = [0u8; 8];
+        bits.copy_from_slice(&bytes[32..40]);
+        let length = u16::from_le_bytes([bytes[40], bytes[41]]);
+        if usize::from(length) > SNAPSHOT_RECORD_MAX {
+            return None;
+        }
+        Some(Self {
+            name: Digest(name),
+            value: f64::from_bits(u64::from_le_bytes(bits)),
+            length,
+        })
+    }
+}
+
 impl<'a> Bindings<'a> {
     /// The table's state, to be restored onto the same storage later.
     pub const fn save(&self) -> BindingsSave {

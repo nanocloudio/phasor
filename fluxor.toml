@@ -29,15 +29,26 @@ targets = ["rp2350", "bcm2712", "wasm"]
 forbid_inline_tests = ["modules"]
 mode                = "strict"
 
-# Every PIC module mounts the engine's shared cores in modules/common whole
-# and consumes a subset of them, so each crate root carries one
-# `#![allow(dead_code)]` with that reason: an `#[expect]` at every unused item
-# of a core another module uses would say less and change more often.
+# A crate-root (or module-level) `#![allow(...)]` / `#![expect(...)]` is
+# banned. Each row below names the exact files and lints where one is
+# permitted, and why: a `(file, lint)` pair no row names fails, and so does a
+# named pair no file carries any more.
+
 [[ci.hygiene.allow_crate_root]]
-prefix = "modules/"
-reason = """PIC modules mount the engine's shared cores in modules/common \
-whole and consume a subset, so every module's compile sees items it does not \
-use."""
+files = [
+    "modules/common/agent.rs",
+    "modules/common/realm.rs",
+    "modules/common/realm/functions.rs",
+    "modules/common/vm.rs",
+    "modules/common/vm/natives/mod.rs",
+    "modules/common/vm/natives/strings.rs",
+]
+lints = ["unexpected_cfgs"]
+reason = """These engine files gate library areas on the omit_json and omit_regexp \
+features, which only the variants that leave an area out declare. A module \
+with no such variant compiles them with no --check-cfg for the flags, where \
+both read as absent, the whole language: the flag set is a fact of each file, \
+not of an item in it."""
 
 # This glob is also the CI materialisation guard: a primary-only checkout has
 # no matching script, and the no-vacuous-phase rule fails the gate explicitly.

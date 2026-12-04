@@ -5,10 +5,6 @@
 //! all. It reads nothing about the caller beyond the frame it was handed.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -17,20 +13,20 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use binding::{
     Answer, CallRecord, Cause, CompletionRecord, Disposition, CALL_FRAME, COMPLETION_FRAME,
@@ -52,6 +48,11 @@ struct State {
     reply_out: i32,
     request: [u8; CALL_FRAME],
     filled: usize,
+    /// Bytes of the last call's payload still on the port. They follow its
+    /// frame and are passed over: this adapter answers by mode, not by what
+    /// a call carried, but a frame read from the middle of a payload is not
+    /// a frame.
+    payload_left: usize,
     replies: [u8; COMPLETION_FRAME * STAGE],
     staged: usize,
     written: usize,
@@ -142,8 +143,19 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         return StepReturn::Done;
     }
 
+    // The payload behind the last frame goes before the next frame is read.
+    if state.payload_left > 0 {
+        let mut scratch = [0u8; 64];
+        let want = state.payload_left.min(scratch.len());
+        // SAFETY: one read into `scratch`, valid for `want` bytes.
+        let got = unsafe { (syscalls.channel_read)(state.request_in, scratch.as_mut_ptr(), want) };
+        if got > 0 {
+            state.payload_left -= (got as usize).min(state.payload_left);
+        }
+    }
     // One request is taken only when there is room for its answer.
-    if state.staged + COMPLETION_FRAME <= state.replies.len()
+    if state.payload_left == 0
+        && state.staged + COMPLETION_FRAME <= state.replies.len()
         && wire::take_frame(
             syscalls,
             state.request_in,
@@ -153,6 +165,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     {
         state.filled = 0;
         if let Some(record) = CallRecord::decode(&state.request) {
+            state.payload_left = record.payload_length as usize;
             if let Some(reply) = answer(state, &record) {
                 let at = state.staged;
                 let frame = reply.encode();
@@ -176,7 +189,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if !state.hung_up && wire::hung_up(syscalls, state.request_in) {
         state.hung_up = true;
     }
-    if state.hung_up && state.staged == 0 && state.filled == 0 {
+    if state.hung_up && state.staged == 0 && state.filled == 0 && state.payload_left == 0 {
         state.phase = 1;
         return StepReturn::Done;
     }

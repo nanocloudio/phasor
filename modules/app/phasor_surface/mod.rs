@@ -16,10 +16,6 @@
 //! only through the bindings the deployment granted the program that runs it.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -28,12 +24,12 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/facade.rs"]
-mod facade;
+pub mod facade;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 #[repr(C)]
 struct State {

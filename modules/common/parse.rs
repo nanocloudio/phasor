@@ -38,39 +38,11 @@ mod primary;
 mod statements;
 #[allow(
     unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
+    reason = "the parser's child files (classes, expressions, patterns, statements and the rest) export their pub(super) productions to it; a feature-trimmed grammar reaches none of some of them"
 )]
-use classes::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use expressions::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use functions::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use modules::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use patterns::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use primary::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use statements::*;
+use {
+    classes::*, expressions::*, functions::*, modules::*, patterns::*, primary::*, statements::*,
+};
 
 /// The expression parser over one source.
 pub struct Parser<'s, 't, 'a, 'k> {

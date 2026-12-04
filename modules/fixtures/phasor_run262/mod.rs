@@ -27,10 +27,6 @@
 //! where refusals are measured. `F`, `X`, and `T` are the hunt list.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use core::ffi::c_void;
 
@@ -41,79 +37,79 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/arena.rs"]
-mod arena;
+pub mod arena;
 #[path = "../../common/bigint.rs"]
-mod bigint;
+pub mod bigint;
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/bytecode.rs"]
-mod bytecode;
+pub mod bytecode;
 #[path = "../../common/diagnostic.rs"]
-mod diagnostic;
+pub mod diagnostic;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/dtoa.rs"]
-mod dtoa;
+pub mod dtoa;
 #[path = "../../common/emit.rs"]
-mod emit;
+pub mod emit;
 #[path = "../../common/env.rs"]
-mod env;
+pub mod env;
 #[path = "../../common/evalsite.rs"]
-mod evalsite;
+pub mod evalsite;
 #[path = "../../common/feature.rs"]
-mod feature;
+pub mod feature;
 #[path = "../../common/gc.rs"]
-mod gc;
+pub mod gc;
 #[path = "../../common/heap.rs"]
-mod heap;
+pub mod heap;
 #[path = "../../common/host_object.rs"]
-mod host_object;
+pub mod host_object;
 #[path = "../../common/job.rs"]
-mod job;
+pub mod job;
 #[path = "../../common/lex.rs"]
-mod lex;
+pub mod lex;
 #[path = "../../common/link.rs"]
-mod link;
+pub mod link;
 #[path = "../../common/lower.rs"]
 #[macro_use]
-mod lower;
+pub mod lower;
 #[path = "../../common/module.rs"]
-mod module;
+pub mod module;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/object.rs"]
-mod object;
+pub mod object;
 #[path = "../../common/parse.rs"]
-mod parse;
+pub mod parse;
 #[path = "../../common/policy.rs"]
-mod policy;
+pub mod policy;
 #[path = "../../common/promise.rs"]
-mod promise;
+pub mod promise;
 #[path = "../../common/realm.rs"]
-mod realm;
+pub mod realm;
 #[path = "../../common/regexp.rs"]
-mod regexp;
+pub mod regexp;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/source.rs"]
-mod source;
+pub mod source;
 #[path = "../../common/string.rs"]
-mod string;
+pub mod string;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/unicode_id.rs"]
-mod unicode_id;
+pub mod unicode_id;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/verify.rs"]
-mod verify;
+pub mod verify;
 #[path = "../../common/vm.rs"]
-mod vm;
+pub mod vm;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use arena::{Arena, Node};
 use bytecode::{Constant, ExceptionRegion, ExportRecord, Function, ImportRecord, Unit};

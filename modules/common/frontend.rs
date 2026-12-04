@@ -77,7 +77,10 @@ pub struct Storage<'a> {
 
 /// Build the borrowed `ParseStorage` from any struct holding the front-end
 /// buffers under their standard names.
-#[allow(unused_macros, reason = "consumed by the fmods that include this file")]
+#[allow(
+    unused_macros,
+    reason = "parse_storage! is defined for the fmods that mount frontend.rs; a crate that mounts frontend.rs without expanding parse_storage! would otherwise warn"
+)]
 macro_rules! parse_storage {
     ($s:expr) => {
         frontend::ParseStorage {
@@ -92,7 +95,10 @@ macro_rules! parse_storage {
 
 /// Build the borrowed `Storage` for the whole pipeline. `lower_storage!`
 /// must be in scope: mount `lower.rs` with `#[macro_use]` before this file.
-#[allow(unused_macros, reason = "consumed by the fmods that include this file")]
+#[allow(
+    unused_macros,
+    reason = "frontend_storage! is defined for the fmods that mount frontend.rs; a crate that mounts frontend.rs without expanding frontend_storage! would otherwise warn"
+)]
 macro_rules! frontend_storage {
     ($s:expr) => {
         frontend::Storage {

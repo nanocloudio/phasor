@@ -1,0 +1,16 @@
+version          = "0.0.1"
+hardware_targets = ["bcm2712", "wasm", "rp2350", "linux"]
+
+# An adapter's snapshot values, for tests of the isolate's `snapshot_in`:
+# `binding::SnapshotFrame` frames for one member (`name`, `<interface>#<member>`),
+# one per value in `values`, `every` steps apart, each with the record
+# `<record><value>`. What a document engine's model host sends whenever its
+# state changes.
+[[ports]]
+name         = "snapshot_out"
+direction    = "output"
+content_type = "OctetStream"
+buffer_size  = 1024
+
+[observability]
+exempt = "fixture whose evidence is the values it supplies"

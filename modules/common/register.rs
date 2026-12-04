@@ -49,9 +49,13 @@ pub const GRANTS_BYTES: usize = 255;
 
 /// One member of an interface: the name a program calls it by, how it is
 /// served, and the method number the adapter knows it as.
+/// The longest member name a register entry holds: the fixed table's names
+/// and those a deployment declares (`declared`).
+pub const MEMBER_NAME: usize = 16;
+
 #[derive(Clone, Copy)]
 pub struct Member {
-    pub name: [u8; 8],
+    pub name: [u8; MEMBER_NAME],
     pub name_length: usize,
     /// Whether the host supplies this member's value at the task boundary
     /// rather than answering a call for it. A snapshot is read with no call
@@ -62,16 +66,29 @@ pub struct Member {
 
 impl Member {
     pub const EMPTY: Self = Self {
-        name: [0; 8],
+        name: [0; MEMBER_NAME],
         name_length: 0,
         snapshot: false,
         method: 0,
     };
 
-    const fn new(name: [u8; 8], name_length: usize, snapshot: bool, method: u32) -> Self {
+    /// A member called `name`, which is at most `MEMBER_NAME` bytes: a
+    /// longer one is cut to nothing, so it can never match a call.
+    const fn new(name: &[u8], snapshot: bool, method: u32) -> Self {
+        let mut held = [0u8; MEMBER_NAME];
+        let length = if name.len() <= MEMBER_NAME {
+            name.len()
+        } else {
+            0
+        };
+        let mut at = 0;
+        while at < length {
+            held[at] = name[at];
+            at += 1;
+        }
         Self {
-            name,
-            name_length,
+            name: held,
+            name_length: length,
             snapshot,
             method,
         }
@@ -91,57 +108,57 @@ pub fn members(interface: &[u8]) -> ([Member; MAX_MEMBERS], usize) {
     let mut out = [Member::EMPTY; MAX_MEMBERS];
     let count = match interface {
         b"wasi:clocks/wall-clock" => {
-            out[0] = Member::new(*b"now\0\0\0\0\0", 3, true, 0);
+            out[0] = Member::new(b"now", true, 0);
             // Waiting is a call: the adapter holds it until the delay has
             // passed, and the promise it answers is what a timer is built on.
-            out[1] = Member::new(*b"sleep\0\0\0", 5, false, 1);
+            out[1] = Member::new(b"sleep", false, 1);
             2
         }
         b"wasi:random/random" => {
-            out[0] = Member::new(*b"random\0\0", 6, false, 0);
+            out[0] = Member::new(b"random", false, 0);
             1
         }
         b"wasi:http/outgoing-handler" => {
-            out[0] = Member::new(*b"send\0\0\0\0", 4, false, 0);
-            out[1] = Member::new(*b"status\0\0", 6, false, 1);
-            out[2] = Member::new(*b"headers\0", 7, false, 2);
-            out[3] = Member::new(*b"read\0\0\0\0", 4, false, 3);
-            out[4] = Member::new(*b"close\0\0\0", 5, false, 4);
-            out[5] = Member::new(*b"origins\0", 7, false, 5);
+            out[0] = Member::new(b"send", false, 0);
+            out[1] = Member::new(b"status", false, 1);
+            out[2] = Member::new(b"headers", false, 2);
+            out[3] = Member::new(b"read", false, 3);
+            out[4] = Member::new(b"close", false, 4);
+            out[5] = Member::new(b"origins", false, 5);
             6
         }
         b"phasor:net/websocket" => {
-            out[0] = Member::new(*b"open\0\0\0\0", 4, false, 0);
-            out[1] = Member::new(*b"send\0\0\0\0", 4, false, 1);
-            out[2] = Member::new(*b"receive\0", 7, false, 2);
-            out[3] = Member::new(*b"close\0\0\0", 5, false, 3);
-            out[4] = Member::new(*b"origin\0\0", 6, false, 4);
+            out[0] = Member::new(b"open", false, 0);
+            out[1] = Member::new(b"send", false, 1);
+            out[2] = Member::new(b"receive", false, 2);
+            out[3] = Member::new(b"close", false, 3);
+            out[4] = Member::new(b"origin", false, 4);
             5
         }
         b"wasi:sockets/tcp" => {
-            out[0] = Member::new(*b"connect\0", 7, false, 0);
-            out[1] = Member::new(*b"send\0\0\0\0", 4, false, 1);
-            out[2] = Member::new(*b"receive\0", 7, false, 2);
-            out[3] = Member::new(*b"close\0\0\0", 5, false, 3);
-            out[4] = Member::new(*b"endpoint", 8, false, 4);
+            out[0] = Member::new(b"connect", false, 0);
+            out[1] = Member::new(b"send", false, 1);
+            out[2] = Member::new(b"receive", false, 2);
+            out[3] = Member::new(b"close", false, 3);
+            out[4] = Member::new(b"endpoint", false, 4);
             5
         }
         b"wasi:filesystem/types" => {
-            out[0] = Member::new(*b"read\0\0\0\0", 4, false, 0);
-            out[1] = Member::new(*b"write\0\0\0", 5, false, 1);
-            out[2] = Member::new(*b"open\0\0\0\0", 4, false, 4);
-            out[3] = Member::new(*b"readAt\0\0", 6, false, 5);
-            out[4] = Member::new(*b"close\0\0\0", 5, false, 6);
-            out[5] = Member::new(*b"size\0\0\0\0", 4, false, 7);
+            out[0] = Member::new(b"read", false, 0);
+            out[1] = Member::new(b"write", false, 1);
+            out[2] = Member::new(b"open", false, 4);
+            out[3] = Member::new(b"readAt", false, 5);
+            out[4] = Member::new(b"close", false, 6);
+            out[5] = Member::new(b"size", false, 7);
             6
         }
         b"phasor:store/keyvalue" => {
-            out[0] = Member::new(*b"read\0\0\0\0", 4, false, 0);
-            out[1] = Member::new(*b"write\0\0\0", 5, false, 1);
-            out[2] = Member::new(*b"list\0\0\0\0", 4, false, 2);
-            out[3] = Member::new(*b"delete\0\0", 6, false, 3);
-            out[4] = Member::new(*b"open\0\0\0\0", 4, false, 4);
-            out[5] = Member::new(*b"readAt\0\0", 6, false, 5);
+            out[0] = Member::new(b"read", false, 0);
+            out[1] = Member::new(b"write", false, 1);
+            out[2] = Member::new(b"list", false, 2);
+            out[3] = Member::new(b"delete", false, 3);
+            out[4] = Member::new(b"open", false, 4);
+            out[5] = Member::new(b"readAt", false, 5);
             6
         }
         _ => 0,
@@ -230,4 +247,184 @@ fn trimmed(entry: &[u8]) -> &[u8] {
         end -= 1;
     }
     entry.get(start..end).unwrap_or(&[])
+}
+
+/// The longest table of embedder interfaces a deployment can declare
+/// (`interfaces`): several interfaces' members, so more than one parameter
+/// entry, and carried chunked.
+pub const DECLARED_BYTES: usize = 512;
+
+/// Every member of every interface a deployment declares, in order.
+///
+/// An embedder -- a document engine, a shell, any host with its own state --
+/// serves interfaces this register has no entry for. A deployment states
+/// them as text, the same text to the isolate and to the router:
+///
+/// ```text
+/// <interface>[@<word>]=<member>:<method>:<class>,...[;<interface>...]
+/// prism:model=state:0:snapshot,commit:1:async,next:2:async
+/// ```
+///
+/// `class` is `async` (a call, answered through the router) or `snapshot` (a
+/// value the host supplies at the task boundary, read with no call). `word`
+/// is the global a host that surfaces grants puts the members under; without
+/// one it is the interface's last segment (`model` above). An interface the
+/// register already holds cannot be declared again: its members are the
+/// register's. A malformed entry, or a member name longer than
+/// `MEMBER_NAME`, is passed over -- `declared_ok` says whether any was.
+///
+/// `visit` is called with the interface, its word and each member.
+pub fn declared(table: &[u8], mut visit: impl FnMut(&[u8], &[u8], Member)) {
+    let mut at = 0usize;
+    while at < table.len() {
+        let mut end = at;
+        while end < table.len() && table.get(end).copied() != Some(b';') {
+            end += 1;
+        }
+        let entry = trimmed(table.get(at..end).unwrap_or(&[]));
+        if let Some((interface, word, list)) = split_declaration(entry) {
+            if members(interface).1 == 0 {
+                each_field(list, b',', |field| {
+                    if let Some(member) = declared_member(field) {
+                        visit(interface, word, member);
+                    }
+                });
+            }
+        }
+        at = end + 1;
+    }
+}
+
+/// Whether every entry of a declared table reads: a deployment whose table
+/// has a typo learns so rather than finding a member quietly missing.
+pub fn declared_ok(table: &[u8]) -> bool {
+    let mut ok = true;
+    each_field(table, b';', |entry| {
+        match split_declaration(trimmed(entry)) {
+            Some((interface, _, list)) if members(interface).1 == 0 => {
+                each_field(list, b',', |field| {
+                    if declared_member(field).is_none() {
+                        ok = false;
+                    }
+                });
+            }
+            _ => ok = false,
+        }
+    });
+    ok
+}
+
+/// A member, from the register or else from what the deployment declared.
+pub fn lookup(table: &[u8], interface: &[u8], name: &[u8]) -> Option<Member> {
+    if members(interface).1 != 0 {
+        return member_of(interface, name);
+    }
+    let mut found = None;
+    declared(table, |declared_interface, _, member| {
+        if found.is_none() && declared_interface == interface && member.name() == name {
+            found = Some(member);
+        }
+    });
+    found
+}
+
+/// Whether `interface` is one the deployment declared, not the register's.
+pub fn is_declared(table: &[u8], interface: &[u8]) -> bool {
+    let mut seen = false;
+    declared(table, |declared_interface, _, _| {
+        seen |= declared_interface == interface
+    });
+    seen
+}
+
+/// The global an interface's members are surfaced under: the register's
+/// word, else the one the deployment declared.
+pub fn word(table: &[u8], interface: &[u8]) -> ([u8; NAMESPACE_MAX], usize) {
+    let fixed = namespace(interface);
+    if fixed.1 != 0 {
+        return fixed;
+    }
+    let mut out = ([0u8; NAMESPACE_MAX], 0usize);
+    declared(table, |declared_interface, word, _| {
+        if out.1 == 0 && declared_interface == interface && word.len() <= NAMESPACE_MAX {
+            if let Some(room) = out.0.get_mut(..word.len()) {
+                room.copy_from_slice(word);
+                out.1 = word.len();
+            }
+        }
+    });
+    out
+}
+
+/// `<interface>[@<word>]=<members>` as its three parts.
+fn split_declaration(entry: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let equals = entry.iter().position(|&b| b == b'=')?;
+    let head = trimmed(entry.get(..equals)?);
+    let list = entry.get(equals + 1..)?;
+    let (interface, word) = match head.iter().position(|&b| b == b'@') {
+        Some(at) => (trimmed(head.get(..at)?), trimmed(head.get(at + 1..)?)),
+        None => {
+            let last = head
+                .iter()
+                .rposition(|&b| b == b':' || b == b'/')
+                .map_or(0, |at| at + 1);
+            (head, head.get(last..)?)
+        }
+    };
+    let word_ok = !word.is_empty()
+        && word.len() <= NAMESPACE_MAX
+        && word.first().is_some_and(u8::is_ascii_alphabetic)
+        && word.iter().all(u8::is_ascii_alphanumeric);
+    if interface.is_empty() || interface.len() > MAX_INTERFACE || !word_ok {
+        return None;
+    }
+    Some((interface, word, list))
+}
+
+/// `<member>:<method>:<class>` as a member.
+fn declared_member(field: &[u8]) -> Option<Member> {
+    let field = trimmed(field);
+    let first = field.iter().position(|&b| b == b':')?;
+    let rest = field.get(first + 1..)?;
+    let second = rest.iter().position(|&b| b == b':')?;
+    let name = trimmed(field.get(..first)?);
+    let method = trimmed(rest.get(..second)?);
+    let class = trimmed(rest.get(second + 1..)?);
+    if name.is_empty()
+        || name.len() > MEMBER_NAME
+        || !name.first().is_some_and(u8::is_ascii_alphabetic)
+        || !name.iter().all(u8::is_ascii_alphanumeric)
+        || method.is_empty()
+        || method.len() > 9
+        || !method.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let mut number = 0u32;
+    for &digit in method {
+        number = number * 10 + u32::from(digit - b'0');
+    }
+    let snapshot = match class {
+        b"snapshot" => true,
+        b"async" => false,
+        _ => return None,
+    };
+    Some(Member::new(name, snapshot, number))
+}
+
+/// Each `separator`-delimited field of `text`, untrimmed; empty fields are
+/// passed over.
+fn each_field(text: &[u8], separator: u8, mut visit: impl FnMut(&[u8])) {
+    let mut at = 0usize;
+    while at < text.len() {
+        let mut end = at;
+        while end < text.len() && text.get(end).copied() != Some(separator) {
+            end += 1;
+        }
+        let field = text.get(at..end).unwrap_or(&[]);
+        if !trimmed(field).is_empty() {
+            visit(field);
+        }
+        at = end + 1;
+    }
 }

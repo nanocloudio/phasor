@@ -7,10 +7,6 @@
 //! digest.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -19,50 +15,50 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/arena.rs"]
-mod arena;
+pub mod arena;
 #[path = "../../common/bytecode.rs"]
-mod bytecode;
+pub mod bytecode;
 #[path = "../../common/diagnostic.rs"]
-mod diagnostic;
+pub mod diagnostic;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/emit.rs"]
-mod emit;
+pub mod emit;
 #[path = "../../common/evalsite.rs"]
-mod evalsite;
+pub mod evalsite;
 #[path = "../../common/feature.rs"]
-mod feature;
+pub mod feature;
 #[path = "../../common/lex.rs"]
-mod lex;
+pub mod lex;
 #[path = "../../common/lower.rs"]
 #[macro_use]
-mod lower;
+pub mod lower;
 #[path = "../../common/frontend.rs"]
 #[macro_use]
-mod frontend;
+pub mod frontend;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/parse.rs"]
-mod parse;
+pub mod parse;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/source.rs"]
-mod source;
+pub mod source;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/trace.rs"]
-mod trace;
+pub mod trace;
 #[path = "../../common/unicode_id.rs"]
-mod unicode_id;
+pub mod unicode_id;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/verify.rs"]
-mod verify;
+pub mod verify;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use arena::Node;
 use bytecode::{Constant, ExceptionRegion, ExportRecord, Function, ImportRecord};
@@ -99,7 +95,7 @@ fluxor_rt::define_params! {
     State;
 
     1, goal, u8, 0, enum { script=0, module=1 }
-        => |s, d, len| { s.goal = p_u8(d, len, 0, 0); };
+        => |s, d, len| { s.goal = p_u8(d, len, 0, GOAL_SCRIPT); };
     2, empty_wait, u32, EMPTY_WAIT_STEPS
         => |s, d, len| { s.empty_wait = p_u32(d, len, 0, EMPTY_WAIT_STEPS); };
 }

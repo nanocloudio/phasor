@@ -13,10 +13,6 @@
 //! task in the middle of one.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -25,77 +21,77 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/agent.rs"]
 #[macro_use]
-mod agent;
+pub mod agent;
 #[path = "../../common/bigint.rs"]
-mod bigint;
+pub mod bigint;
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/bytecode.rs"]
-mod bytecode;
+pub mod bytecode;
 #[path = "../../common/capability.rs"]
-mod capability;
+pub mod capability;
 #[path = "../../common/closure.rs"]
-mod closure;
+pub mod closure;
 #[path = "../../common/diagnostic.rs"]
-mod diagnostic;
+pub mod diagnostic;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/dtoa.rs"]
-mod dtoa;
+pub mod dtoa;
 #[path = "../../common/env.rs"]
-mod env;
+pub mod env;
 #[path = "../../common/evalsite.rs"]
-mod evalsite;
+pub mod evalsite;
 #[path = "../../common/feature.rs"]
-mod feature;
+pub mod feature;
 #[path = "../../common/gc.rs"]
-mod gc;
+pub mod gc;
 #[path = "../../common/heap.rs"]
-mod heap;
+pub mod heap;
 #[path = "../../common/host_object.rs"]
-mod host_object;
+pub mod host_object;
 #[path = "../../common/job.rs"]
-mod job;
+pub mod job;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/object.rs"]
-mod object;
+pub mod object;
 #[path = "../../common/policy.rs"]
-mod policy;
+pub mod policy;
 #[path = "../../common/promise.rs"]
-mod promise;
+pub mod promise;
 #[path = "../../common/realm.rs"]
-mod realm;
+pub mod realm;
 #[path = "../../common/regexp.rs"]
-mod regexp;
+pub mod regexp;
 #[path = "../../common/register.rs"]
-mod register;
+pub mod register;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/string.rs"]
-mod string;
+pub mod string;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/trace.rs"]
-mod trace;
+pub mod trace;
 #[path = "../../common/unicode_id.rs"]
-mod unicode_id;
+pub mod unicode_id;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/verify.rs"]
-mod verify;
+pub mod verify;
 #[path = "../../common/vm.rs"]
-mod vm;
+pub mod vm;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use binding::{
-    Answer, Binding, CallRecord, Cause, CompletionRecord, Disposition, Pending, CALL_FRAME,
-    COMPLETION_FRAME,
+    Answer, Binding, CallRecord, Cause, CompletionRecord, Disposition, Pending, SnapshotFrame,
+    CALL_FRAME, COMPLETION_FRAME, SNAPSHOT_FRAME, SNAPSHOT_RECORD_HEADER, SNAPSHOT_RECORD_MAX,
 };
 use bytecode::Unit;
 use closure::Closure;
@@ -149,6 +145,7 @@ mod profile {
     /// 32 KiB body, and doubling the arena changes nothing. What costs is the
     /// number of allocations the decode makes, not the bytes it holds — see
     /// `bytesToText` in `modules/common/facade.rs`.
+    #[cfg(not(any(fluxor_abi = "thumbv8m", feature = "profile_embedded")))]
     pub mod application {
         pub const IMAGE_CAPACITY: usize = 64 * 1024;
         pub const ARENA_BYTES: usize = 256 * 1024;
@@ -184,6 +181,8 @@ mod profile {
         /// handed. An image cannot hold a function longer than itself, so
         /// matching the image capacity is exactly enough.
         pub const VERIFIER_CAPACITY: usize = 16 * 1024;
+        /// Binding indices a snapshot record can be held for: every one.
+        pub const SNAPSHOT_INDICES: usize = crate::MAX_BINDINGS;
     }
 
     /// Sized to share a 240 KiB module-state arena: under 180 KiB of state
@@ -199,6 +198,7 @@ mod profile {
     /// Eight kilobytes of image is the console-and-timers surface a part this
     /// size carries ahead of its program (packaging/embedded/surface.js, some
     /// 3.3 KB compiled) and a program of a hundred lines or so.
+    #[cfg(any(fluxor_abi = "thumbv8m", feature = "profile_embedded"))]
     pub mod embedded {
         /// Host stack the machine may use below its entry. Every module on
         /// an RP part steps on the kernel's one stack, 40 KiB of which a
@@ -246,6 +246,11 @@ mod profile {
         pub const PAYLOAD_BYTES: usize = 2048;
         pub const ROOT_COUNT: usize = 1024;
         pub const VERIFIER_CAPACITY: usize = 2048;
+        /// Binding indices a snapshot record can be held for: `host` and the
+        /// first three grants, 1 KiB, so a deployment lists its snapshot
+        /// grants first. A snapshot member granted later still reads its
+        /// number; its record is refused whole.
+        pub const SNAPSHOT_INDICES: usize = 4;
     }
 }
 use profile::*;
@@ -270,6 +275,13 @@ const PRINT_BYTES: usize = 256;
 const PRINT_LINE: usize = 120;
 /// Grant entries the surface can place: one per admitted binding.
 const SURFACE_ENTRIES: usize = MAX_BINDINGS;
+/// Bytes one binding's snapshot record takes: its length, then the record.
+const SNAPSHOT_STRIDE: usize = SNAPSHOT_RECORD_HEADER + SNAPSHOT_RECORD_MAX;
+/// Snapshot frames taken from `snapshot_in` in one step.
+const SNAPSHOTS_PER_STEP: usize = 8;
+/// The embedder interfaces a deployment may declare, as text: the bound the
+/// router holds the same text under.
+use register::DECLARED_BYTES;
 const JOB_COUNT: usize = 32;
 /// Bindings this isolate admits, and calls it lets be outstanding at once.
 ///
@@ -426,7 +438,19 @@ fn admitted_bindings(state: &State) -> ([Binding; MAX_BINDINGS], usize) {
     // it. Two runs of `http` separated by `clock` are one capability.
     let mut seen = [crate::digest::Digest([0u8; 32]); MAX_BINDINGS];
     let mut seen_count = 0usize;
-    each_grant(state, |interface, name| {
+    // The graph states its grants as text, and each is digested here, so
+    // the name an image requires and the name a deployment grants are
+    // computed by one function over one form.
+    let names = state.grants.get(..state.grants_length).unwrap_or(&[]);
+    let declared = declared(state);
+    register::grants(names, |interface, member| {
+        let name = capability::name_of(interface, member);
+        // A snapshot member of an interface the deployment declared is read
+        // with no call, from the value an adapter supplied on `snapshot_in`.
+        // The register's own snapshot members stay calls here: this isolate
+        // supplies no value for them, and a call answers what one would.
+        let snapshot = register::is_declared(declared, interface)
+            && register::lookup(declared, interface, member).is_some_and(|m| m.snapshot);
         let mark = crate::digest::digest(interface);
         let mut scope = 0u32;
         let mut at = 0usize;
@@ -455,8 +479,16 @@ fn admitted_bindings(state: &State) -> ([Binding; MAX_BINDINGS], usize) {
                 name,
                 in_flight_max: IN_FLIGHT_MAX,
                 in_flight: 0,
-                class: binding::Class::Async,
-                snapshot: 0.0,
+                class: if snapshot {
+                    binding::Class::Snapshot
+                } else {
+                    binding::Class::Async
+                },
+                snapshot: if snapshot {
+                    state.snapshot_values.get(count).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                },
                 scope,
             };
             count += 1;
@@ -465,16 +497,80 @@ fn admitted_bindings(state: &State) -> ([Binding; MAX_BINDINGS], usize) {
     (out, count)
 }
 
-/// Call `visit` with the name of every capability the graph granted.
-///
-/// The graph states them as text and this digests each in turn, so the name an
-/// image requires and the name a deployment grants are computed by one
-/// function over one form. A grant this cannot read is not a grant.
-fn each_grant(state: &State, mut visit: impl FnMut(&[u8], crate::digest::Digest)) {
-    let names = state.grants.get(..state.grants_length).unwrap_or(&[]);
-    register::grants(names, |interface, member| {
-        visit(interface, capability::name_of(interface, member));
-    });
+/// The declared interfaces, or none when the table overflowed or does not
+/// read: a deployment's typo refuses the whole table rather than quietly
+/// dropping a member.
+fn declared(state: &State) -> &[u8] {
+    let table = state.declared.get(..state.declared_length).unwrap_or(&[]);
+    if register::declared_ok(table) {
+        table
+    } else {
+        &[]
+    }
+}
+
+/// Take what `snapshot_in` carries, between turns only: each frame's value
+/// and record become its binding's for the turns that follow. A frame that
+/// names no granted snapshot binding, or a record longer than its binding's
+/// region holds, is passed over whole.
+fn take_snapshots(state: &mut State, syscalls: &SyscallTable) {
+    if state.snapshot_in < 0 || state.turn_open {
+        return;
+    }
+    let mut taken = 0usize;
+    while taken < SNAPSHOTS_PER_STEP {
+        if !state.snapshot_frame_ready {
+            if !wire::take_frame(
+                syscalls,
+                state.snapshot_in,
+                &mut state.snapshot_frame,
+                &mut state.snapshot_filled,
+            ) {
+                return;
+            }
+            state.snapshot_filled = 0;
+            state.snapshot_frame_ready = true;
+            state.snapshot_record_filled = 0;
+            state.snapshot_record_length = SnapshotFrame::decode(&state.snapshot_frame)
+                .map_or(0, |frame| usize::from(frame.length));
+        }
+        if !wire::take_payload(
+            syscalls,
+            state.snapshot_in,
+            &mut state.snapshot_record,
+            &mut state.snapshot_record_filled,
+            state.snapshot_record_length,
+        ) {
+            return;
+        }
+        state.snapshot_frame_ready = false;
+        taken += 1;
+        let Some(frame) = SnapshotFrame::decode(&state.snapshot_frame) else {
+            continue;
+        };
+        let (bindings, count) = admitted_bindings(state);
+        let Some(index) = bindings
+            .get(..count)
+            .unwrap_or(&[])
+            .iter()
+            .position(|b| b.name == frame.name && b.class == binding::Class::Snapshot)
+        else {
+            continue;
+        };
+        if let Some(value) = state.snapshot_values.get_mut(index) {
+            *value = frame.value;
+        }
+        let length = usize::from(frame.length);
+        let record = state.snapshot_record.get(..length).unwrap_or(&[]);
+        let at = index * SNAPSHOT_STRIDE;
+        if let Some(region) = state.snapshot_records.get_mut(at..at + SNAPSHOT_STRIDE) {
+            let (header, body) = region.split_at_mut(SNAPSHOT_RECORD_HEADER);
+            if let Some(place) = body.get_mut(..length) {
+                place.copy_from_slice(record);
+                header.copy_from_slice(&frame.length.to_le_bytes());
+            }
+        }
+    }
 }
 
 /// The binding that serves a capability, by the name both ends compute.
@@ -600,20 +696,24 @@ impl SurfaceEntry {
 
 /// Every granted member a program can call, in admission order, so that the
 /// binding each is defined over is the one `admitted_bindings` admitted for
-/// it. A snapshot member is read at a task boundary rather than called, and
-/// this isolate supplies none, so it is not surfaced; nor is an interface the
-/// register has no word for.
+/// it. A snapshot member of a declared interface is surfaced too, and reads
+/// the value an adapter supplied; the register's own snapshot members are
+/// not, because this isolate supplies no value for them. An interface with no
+/// word -- neither the register's nor a declared one -- is not surfaced.
 fn surface_entries(state: &State) -> ([SurfaceEntry; SURFACE_ENTRIES], usize) {
     let mut out = [SurfaceEntry::EMPTY; SURFACE_ENTRIES];
     let mut count = 0usize;
     // Binding 0 is `host`; each grant follows in order.
     let mut binding = 1u32;
     let names = state.grants.get(..state.grants_length).unwrap_or(&[]);
+    let declared = declared(state);
     register::grants(names, |interface, member| {
         let index = binding;
         binding += 1;
-        let (namespace, namespace_length) = register::namespace(interface);
-        let callable = register::member_of(interface, member).is_some_and(|m| !m.snapshot);
+        let (namespace, namespace_length) = register::word(declared, interface);
+        let supplied = register::is_declared(declared, interface);
+        let callable =
+            register::lookup(declared, interface, member).is_some_and(|m| !m.snapshot || supplied);
         if namespace_length == 0 || !callable || member.len() > register::MAX_MEMBER {
             return;
         }
@@ -756,6 +856,29 @@ struct State {
     /// both ends, which is what keeps them from drifting apart again.
     grants: [u8; GRANTS_BYTES],
     grants_length: usize,
+    /// The embedder interfaces the deployment declares (`declare`): members
+    /// the register has no entry for, each with its method and class. Longer
+    /// than `DECLARED_BYTES` when the table overflowed.
+    declared: [u8; DECLARED_BYTES],
+    declared_length: usize,
+    /// Snapshot values an adapter supplies across the graph
+    /// (`binding::SnapshotFrame`), for the snapshot members of declared
+    /// interfaces.
+    snapshot_in: i32,
+    /// Each binding's snapshot number, carried into every step's table.
+    snapshot_values: [f64; MAX_BINDINGS],
+    /// Each binding's snapshot record, as `Bindings::attach_records` lays
+    /// them out: a length, then the bytes.
+    snapshot_records: [u8; SNAPSHOT_INDICES * SNAPSHOT_STRIDE],
+    snapshot_frame: [u8; SNAPSHOT_FRAME],
+    snapshot_filled: usize,
+    snapshot_frame_ready: bool,
+    snapshot_record: [u8; SNAPSHOT_RECORD_MAX],
+    snapshot_record_filled: usize,
+    snapshot_record_length: usize,
+    /// A turn is running: the body, or jobs queued. Snapshot values are
+    /// taken only between turns, so none changes while one runs.
+    turn_open: bool,
     /// What the control port has asked for, applied to the machine each step.
     cancel_requested: bool,
     deadline: u64,
@@ -841,7 +964,8 @@ struct State {
     /// staged from `image_in`.
     preloaded: bool,
     /// Where the image comes from when the graph carried no parameter: the
-    /// bundle's program section, asked once (`PROGRAM_*`).
+    /// bundle's program section, asked once: 0 until it is asked, then one
+    /// of the `PROGRAM_*` values.
     program_phase: u8,
     /// The program's address where it can be read in place -- flash on a
     /// board, the mapped bundle on a host -- or 0, when it is copied into
@@ -1040,6 +1164,7 @@ fn start(state: &mut State) -> bool {
     let mut storage = agent_storage!(state);
     storage.payloads = Some(&mut state.call_payloads);
     storage.resources = Some(&mut state.resources);
+    storage.records = Some((&mut state.snapshot_records[..], SNAPSHOT_STRIDE));
     let building = state.building;
     let started = agent::fresh_built(
         units.get(..count).unwrap_or(&[]),
@@ -1138,6 +1263,23 @@ fn advance(state: &mut State) -> Advance {
         host_stack: HOST_STACK_BYTES,
         collection_budget: COLLECTION_BUDGET,
     };
+    // The snapshot numbers the turns of this step read. The machine's own
+    // table is the one the last step saved, so a value taken since reaches
+    // it here; values change only between turns, so this is the same value
+    // for the whole of any turn.
+    let mut snapshots = [(0u32, 0.0f64); MAX_BINDINGS];
+    let mut snapshot_count = 0usize;
+    {
+        let (admitted, admitted_count) = admitted_bindings(state);
+        for (index, binding) in admitted.iter().take(admitted_count).enumerate() {
+            if binding.class == binding::Class::Snapshot {
+                if let Some(slot) = snapshots.get_mut(snapshot_count) {
+                    *slot = (index as u32, binding.snapshot);
+                    snapshot_count += 1;
+                }
+            }
+        }
+    }
     let linked = state.linked;
     let module_count = state.module_count;
     let import_count = state.import_count;
@@ -1157,6 +1299,7 @@ fn advance(state: &mut State) -> Advance {
     let mut storage = agent_storage!(state);
     storage.payloads = Some(&mut state.call_payloads);
     storage.resources = Some(&mut state.resources);
+    storage.records = Some((&mut state.snapshot_records[..], SNAPSHOT_STRIDE));
     let realm = state.realm;
     let saves = state.saves;
     let count = if linked { module_count as usize } else { 1 };
@@ -1178,6 +1321,9 @@ fn advance(state: &mut State) -> Advance {
                 machine.refuel(u64::from(steps));
             }
             machine.retain(state.result_value);
+            for &(binding, value) in snapshots.iter().take(snapshot_count) {
+                let _ = machine.commit_snapshot(binding, value);
+            }
             // What the control port asked for reaches the machine here, every step:
             // a cancel is sticky, and a deadline passes when a reported time reaches
             // it. The machine observes both only at safe points.
@@ -1476,6 +1622,9 @@ fn advance(state: &mut State) -> Advance {
                 }
             }
 
+            // A turn is open while the body runs or a reaction waits: until
+            // both are over, a snapshot value that arrives waits too.
+            state.turn_open = !state.body_done || !queue_idle(machine);
             state.fuel_spent = u64::from(steps).saturating_sub(machine.fuel());
             state.collections = machine.collections();
             // SAFETY: as above.
@@ -1603,7 +1752,7 @@ fn render_rejection(
 entry! {
     State;
     primary { image_in, result_out }
-    inputs { completion_in = 1, control_in = 2 }
+    inputs { completion_in = 1, control_in = 2, snapshot_in = 3 }
     outputs { call_out = 1, diagnostic_out = 2, exit_out = 3 }
     params apply_params
     stack STACK_BYTES
@@ -1644,7 +1793,7 @@ fluxor_rt::define_params! {
     State;
 
     1, steps, u32, 20_000_000
-        => |s, d, len| { s.steps = p_u32(d, len, 0, 20_000_000); };
+        => |s, d, len| { s.steps = p_u32(d, len, 0, STEPS); };
 
     2, call_wait, u32, 5_000
         => |s, d, len| { s.call_wait = p_u32(d, len, 0, WAIT_LIMIT); };
@@ -1677,6 +1826,31 @@ fluxor_rt::define_params! {
     // loader's and is reused for the next module.
     7, image, blob, 0
         => |s, d, len| { preload_chunk(s, d, len); };
+
+    // The interfaces an embedder serves that the register has no entry for
+    // (`register::declared`), the same text the router is given. Appended:
+    // the packer splits a table longer than one entry across several under
+    // this tag. One that overflows is marked so, and none of it is admitted.
+    8, declare, str_chunked, 0
+        => |s, d, len| {
+            let room = DECLARED_BYTES.saturating_sub(s.declared_length);
+            let taken = if len > room { room } else { len };
+            if taken > 0 {
+                // SAFETY: the params reader hands a pointer valid for `len`
+                // bytes, and `taken` fits what is left of the field.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        d,
+                        s.declared.as_mut_ptr().add(s.declared_length),
+                        taken,
+                    );
+                }
+            }
+            s.declared_length += taken;
+            if len > room {
+                s.declared_length = DECLARED_BYTES + 1;
+            }
+        };
 }
 
 /// Copy `src` over `dst` when the lengths agree, answering whether it did.
@@ -2012,15 +2186,14 @@ fn image_bytes(state: &State) -> Option<&[u8]> {
     state.image.get(..state.image_length)
 }
 
-const PROGRAM_UNASKED: u8 = 0;
 const PROGRAM_COPYING: u8 = 1;
 const PROGRAM_LOADED: u8 = 2;
 const PROGRAM_ABSENT: u8 = 3;
 /// Bytes of a program copied a step: a flash read, well inside a deadline.
 const PROGRAM_CHUNK: usize = 2048;
 /// The `kind` a graph names a Phasor image by, hashed as the packer hashes
-/// it (the SDK's FNV-1a).
-const PROGRAM_KIND: u32 = fnv1a(b"phasor");
+/// it (the ABI's FNV-1a).
+const PROGRAM_KIND: u32 = fluxor_abi::wire::fnv1a32(b"phasor");
 
 enum Program {
     /// Still being copied: ask again next step.
@@ -2353,6 +2526,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
     if state.phase == 1 {
         push_calls(state, syscalls);
+        // Between turns, the values the next one reads; then the answer that
+        // starts it.
+        take_snapshots(state, syscalls);
         pull_completion(state, syscalls);
         // SAFETY: the table is the loader's, live for the module's lifetime.
         let began = unsafe { dev_micros(syscalls) };

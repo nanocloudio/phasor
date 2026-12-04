@@ -25,10 +25,6 @@
 //! compiled one.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -37,25 +33,25 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/bytecode.rs"]
-mod bytecode;
+pub mod bytecode;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/emit.rs"]
-mod emit;
+pub mod emit;
 #[path = "../../common/feature.rs"]
-mod feature;
+pub mod feature;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 
 use bytecode::{Function, Opcode};
 use emit::{CodeBuilder, Patch, UnitWriter};
 #[path = "../../common/trace.rs"]
-mod trace;
+pub mod trace;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 /// Copy `src` into `dst` when they are the same length, answering whether
 /// they were: a copy whose lengths the compiler cannot prove equal would
@@ -176,7 +172,7 @@ fluxor_rt::define_params! {
             }
         };
     3, shape, u8, 0, enum { exact=0, digits=1 }
-        => |s, d, len| { s.shape = p_u8(d, len, 0, 0); };
+        => |s, d, len| { s.shape = p_u8(d, len, 0, SHAPE_EXACT); };
     4, specifier, str, 0
         => |s, d, len| {
             let taken = if len > SPECIFIER_BYTES { SPECIFIER_BYTES } else { len };

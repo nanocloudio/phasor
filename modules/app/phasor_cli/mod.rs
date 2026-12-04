@@ -10,10 +10,6 @@
 //! error output, and sets an exit status that says whether anything failed.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -22,14 +18,14 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/diagnostic.rs"]
-mod diagnostic;
+pub mod diagnostic;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use diagnostic::{Diagnostic, Severity, FRAME};
 

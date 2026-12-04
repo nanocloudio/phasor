@@ -54,7 +54,6 @@ impl Lowering<'_, '_, '_, '_> {
         let finaliser = Finaliser {
             node: NONE,
             context_depth: self.context_depth,
-            try_depth: self.try_depth,
             scope: self.scope,
             iterator: stack,
             flag: if awaited {

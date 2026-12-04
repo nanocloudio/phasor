@@ -15,7 +15,7 @@
 
 #![allow(
     unexpected_cfgs,
-    reason = "the omit flags belong to the variants of the modules that can leave a library area out; a module that declares no variant receives no matching --check-cfg, and for it every flag is absent, which is the whole language"
+    reason = "the agent's storage tests omit_regexp to drop the RegExp buffers, a flag only a RegExp-less variant declares; for every other module it is absent"
 )]
 
 use core::ffi::c_void;
@@ -74,7 +74,10 @@ pub struct Storage<'a> {
 
 /// Build the borrowed `Storage` from any struct holding the machine's buffers
 /// under their standard names.
-#[allow(unused_macros, reason = "consumed by the fmods that include this file")]
+#[allow(
+    unused_macros,
+    reason = "agent_storage! is defined for the fmods that mount agent.rs; a crate that mounts agent.rs without expanding agent_storage! would otherwise warn"
+)]
 macro_rules! agent_storage {
     ($s:expr) => {
         agent::Storage {

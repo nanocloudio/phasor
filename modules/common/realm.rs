@@ -7,7 +7,7 @@
 
 #![allow(
     unexpected_cfgs,
-    reason = "the omit flags belong to the variants of the modules that can leave a library area out; a module that declares no variant receives no matching --check-cfg, and for it every flag is absent, which is the whole language"
+    reason = "the realm installs its JSON and RegExp intrinsics unless omit_json or omit_regexp, flags only the trimming variants declare; elsewhere both read as absent"
 )]
 
 use crate::env;
@@ -56,92 +56,20 @@ mod strings;
 mod symbols;
 #[path = "realm/weak.rs"]
 mod weak;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use arrays::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use buffers::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use collections::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use date::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use errors::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use functions::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use iterators::*;
 #[cfg(not(feature = "omit_json"))]
 #[allow(
     unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
+    reason = "the JSON intrinsic's pub(super) constructors, present unless omit_json, unreferenced by a realm that installs no JSON object"
 )]
 use json::*;
 #[allow(
     unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
+    reason = "the realm's intrinsic builders, one child file per library area, export their pub(super) constructors to it; a realm built with areas omitted installs none from some of them"
 )]
-use math::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use numbers::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use objects::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use promises::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use proxy::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use reflect::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use strings::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use symbols::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use weak::*;
+use {
+    arrays::*, buffers::*, collections::*, date::*, errors::*, functions::*, iterators::*, math::*,
+    numbers::*, objects::*, promises::*, proxy::*, reflect::*, strings::*, symbols::*, weak::*,
+};
 
 /// The functions the engine implements itself.
 pub mod native {

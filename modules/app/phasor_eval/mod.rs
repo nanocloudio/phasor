@@ -1,10 +1,6 @@
 //! The bounded expression evaluator as a Fluxor transformer module.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -13,10 +9,10 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/eval_core.rs"]
-mod eval_core;
+pub mod eval_core;
 use eval_core::{evaluate, EvalError};
 
 const SOURCE_CAPACITY: usize = 256;

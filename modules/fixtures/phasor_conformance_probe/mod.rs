@@ -6,10 +6,6 @@
 //! a claim.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -18,82 +14,82 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/arena.rs"]
-mod arena;
+pub mod arena;
 #[path = "../../common/bigint.rs"]
-mod bigint;
+pub mod bigint;
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/bytecode.rs"]
-mod bytecode;
+pub mod bytecode;
 #[path = "../../common/diagnostic.rs"]
-mod diagnostic;
+pub mod diagnostic;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/dtoa.rs"]
-mod dtoa;
+pub mod dtoa;
 #[path = "../../common/emit.rs"]
-mod emit;
+pub mod emit;
 #[path = "../../common/env.rs"]
-mod env;
+pub mod env;
 #[path = "../../common/evalsite.rs"]
-mod evalsite;
+pub mod evalsite;
 #[path = "../../common/feature.rs"]
-mod feature;
+pub mod feature;
 #[path = "../../common/gc.rs"]
-mod gc;
+pub mod gc;
 #[path = "../../common/heap.rs"]
-mod heap;
+pub mod heap;
 #[path = "../../common/host_object.rs"]
-mod host_object;
+pub mod host_object;
 #[path = "../../common/job.rs"]
-mod job;
+pub mod job;
 #[path = "../../common/lex.rs"]
-mod lex;
+pub mod lex;
 #[path = "../../common/lower.rs"]
 #[macro_use]
-mod lower;
+pub mod lower;
 #[path = "../../common/frontend.rs"]
 #[macro_use]
-mod frontend;
+pub mod frontend;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/object.rs"]
-mod object;
+pub mod object;
 #[path = "../../common/parse.rs"]
-mod parse;
+pub mod parse;
 #[path = "../../common/policy.rs"]
-mod policy;
+pub mod policy;
 #[path = "../../common/probe.rs"]
-mod probe;
+pub mod probe;
 #[path = "../../common/promise.rs"]
-mod promise;
+pub mod promise;
 #[path = "../../common/realm.rs"]
-mod realm;
+pub mod realm;
 #[path = "../../common/regexp.rs"]
-mod regexp;
+pub mod regexp;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/source.rs"]
-mod source;
+pub mod source;
 #[path = "../../common/string.rs"]
-mod string;
+pub mod string;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/unicode_id.rs"]
-mod unicode_id;
+pub mod unicode_id;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/vectors.rs"]
-mod vectors;
+pub mod vectors;
 #[path = "../../common/verify.rs"]
-mod verify;
+pub mod verify;
 #[path = "../../common/vm.rs"]
-mod vm;
+pub mod vm;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use arena::Node;
 use bytecode::{Constant, ExceptionRegion, ExportRecord, Function, ImportRecord, Unit};
@@ -244,44 +240,6 @@ fn holds(heap: &Heap<'_>, handle: Handle, text: &[u8]) -> bool {
         index += 1;
     }
     true
-}
-
-/// Whether running `source` throws.
-fn throws(storage: &mut Storage, source: &[u8]) -> bool {
-    let length = {
-        let mut front = frontend_storage!(storage);
-        let goal = frontend::Goal::Script;
-        match frontend::compile(source, goal, Limits::CEILING, FUEL, &mut front) {
-            Ok(compiled) => compiled.length,
-            Err(_) => return false,
-        }
-    };
-    let Some(bytes) = storage.image.get(..length) else {
-        return false;
-    };
-    let Ok(unit) = Unit::parse(bytes) else {
-        return false;
-    };
-    let mut heap = Heap::new(&mut storage.arena, &mut storage.slots);
-    let mut atoms = Atoms::new(&mut storage.entries, &mut storage.handles);
-    let Ok(realm) = realm::create(&mut heap, &mut atoms) else {
-        return false;
-    };
-    let mut machine = Vm::new(
-        &unit,
-        &mut heap,
-        &mut atoms,
-        &mut storage.frames,
-        &mut storage.registers,
-        realm,
-        STEPS,
-    );
-    machine.attach_regexp(
-        &mut storage.choices,
-        &mut storage.undo,
-        &mut storage.subject,
-    );
-    matches!(machine.run(), Completion::Throw(_))
 }
 
 fn run_case(storage: &mut Storage, case: u16) -> bool {

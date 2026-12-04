@@ -64,69 +64,12 @@ mod scopes;
 mod statements;
 #[allow(
     unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
+    reason = "the lowering pass's child files (calls, classes, loops, patterns and the rest) export their pub(super) emitters to it; a feature-trimmed front end reaches none of some of them"
 )]
-use calls::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use classes::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use constants::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use exceptions::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use expressions::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use functions::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use loops::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use modules::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use patterns::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use prologues::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use references::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use scopes::*;
-#[allow(
-    unused_imports,
-    reason = "a child file's `pub(super)` items, of which a feature-trimmed build may reference none"
-)]
-use statements::*;
+use {
+    calls::*, classes::*, constants::*, exceptions::*, expressions::*, functions::*, loops::*,
+    modules::*, patterns::*, prologues::*, references::*, scopes::*, statements::*,
+};
 
 /// Storage the lowering writes into. Every buffer is caller-provided, so the
 /// compiler allocates nothing.
@@ -160,7 +103,10 @@ pub struct Storage<'a> {
 /// Build the borrowed `Storage` from any struct holding the standard
 /// front-end buffers under their standard names. One edit here adds a
 /// buffer for every consumer, instead of one edit per fixture.
-#[allow(unused_macros, reason = "consumed by the fmods that include this file")]
+#[allow(
+    unused_macros,
+    reason = "lower_storage! is defined for the fmods that mount lower.rs; a crate that mounts lower.rs without expanding lower_storage! would otherwise warn"
+)]
 macro_rules! lower_storage {
     ($s:expr) => {
         lower::Storage {
@@ -1033,9 +979,6 @@ struct Target {
 struct Finaliser {
     node: u32,
     context_depth: u32,
-    /// How deeply the owning `try` is nested, which decides which exception
-    /// regions an inline copy of this finaliser is excluded from.
-    try_depth: u32,
     /// The scope the `try` was entered in. An inline copy lowers in it, so a
     /// name resolves at the depth the exit's pops leave behind, not at the
     /// depth of whatever scope the exit was written inside.
@@ -1083,7 +1026,6 @@ impl Finaliser {
     const EMPTY: Self = Self {
         node: NONE,
         context_depth: 0,
-        try_depth: 0,
         scope: NONE,
         iterator: u32::MAX,
         flag: u32::MAX,
@@ -1116,10 +1058,6 @@ struct Lowering<'a, 'b, 'c, 'p> {
     /// Where a nullish link of the optional chain being lowered jumps: the
     /// chain's root binds it, so `a?.b.c` skips the whole tail at once.
     chain_exit: Option<Label>,
-    /// Ranges holding an inline finaliser copy, each tagged with its owning
-    /// `try`'s depth: a region belonging to a `try` nested that deep or
-    /// deeper must not cover the copy, or a throwing `finally` would run
-    /// itself again.
     /// Ranges of code an exit copied a finaliser into — a `finally`, an
     /// iterator's close — as (from, to, the finaliser's index).
     holes: [(u32, u32, u32); MAX_HOLES],

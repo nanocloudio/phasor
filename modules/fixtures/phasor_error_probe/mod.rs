@@ -2,10 +2,6 @@
 //! constructors, unwinding to a handler, and a throw that crosses a frame.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -14,80 +10,80 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/arena.rs"]
-mod arena;
+pub mod arena;
 #[path = "../../common/bigint.rs"]
-mod bigint;
+pub mod bigint;
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/bytecode.rs"]
-mod bytecode;
+pub mod bytecode;
 #[path = "../../common/diagnostic.rs"]
-mod diagnostic;
+pub mod diagnostic;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/dtoa.rs"]
-mod dtoa;
+pub mod dtoa;
 #[path = "../../common/emit.rs"]
-mod emit;
+pub mod emit;
 #[path = "../../common/env.rs"]
-mod env;
+pub mod env;
 #[path = "../../common/evalsite.rs"]
-mod evalsite;
+pub mod evalsite;
 #[path = "../../common/feature.rs"]
-mod feature;
+pub mod feature;
 #[path = "../../common/gc.rs"]
-mod gc;
+pub mod gc;
 #[path = "../../common/heap.rs"]
-mod heap;
+pub mod heap;
 #[path = "../../common/host_object.rs"]
-mod host_object;
+pub mod host_object;
 #[path = "../../common/job.rs"]
-mod job;
+pub mod job;
 #[path = "../../common/lex.rs"]
-mod lex;
+pub mod lex;
 #[path = "../../common/lower.rs"]
 #[macro_use]
-mod lower;
+pub mod lower;
 #[path = "../../common/frontend.rs"]
 #[macro_use]
-mod frontend;
+pub mod frontend;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/object.rs"]
-mod object;
+pub mod object;
 #[path = "../../common/parse.rs"]
-mod parse;
+pub mod parse;
 #[path = "../../common/policy.rs"]
-mod policy;
+pub mod policy;
 #[path = "../../common/probe.rs"]
-mod probe;
+pub mod probe;
 #[path = "../../common/promise.rs"]
-mod promise;
+pub mod promise;
 #[path = "../../common/realm.rs"]
-mod realm;
+pub mod realm;
 #[path = "../../common/regexp.rs"]
-mod regexp;
+pub mod regexp;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/source.rs"]
-mod source;
+pub mod source;
 #[path = "../../common/string.rs"]
-mod string;
+pub mod string;
 #[path = "../../common/text.rs"]
-mod text;
+pub mod text;
 #[path = "../../common/unicode_id.rs"]
-mod unicode_id;
+pub mod unicode_id;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/verify.rs"]
-mod verify;
+pub mod verify;
 #[path = "../../common/vm.rs"]
-mod vm;
+pub mod vm;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use arena::Node;
 use bytecode::{Constant, ExceptionRegion, ExportRecord, Function, ImportRecord, Opcode, Unit};
@@ -432,82 +428,9 @@ fn build_crossing_unit(storage: &mut Storage) -> Option<usize> {
         .ok()
 }
 
-/// Build a two-function unit: an entry, and a callee that adds its first
-/// argument to a value it closed over.
-fn build_closure_unit(storage: &mut Storage) -> Option<usize> {
-    let mut entry = [0u8; 16];
-    let entry_length = {
-        let mut builder = CodeBuilder::new(
-            &mut entry,
-            &mut storage.safe_points,
-            &mut storage.patches,
-            &mut storage.labels,
-        );
-        builder.emit(Opcode::LdaUndefined, &[]);
-        builder.emit(Opcode::Return, &[]);
-        builder.finish().ok()?
-    };
-    let mut callee = [0u8; 32];
-    let callee_length = {
-        let mut builder = CodeBuilder::new(
-            &mut callee,
-            &mut storage.safe_points,
-            &mut storage.patches,
-            &mut storage.labels,
-        );
-        builder.emit(Opcode::LdaContextSlot, &[0, 1]);
-        builder.emit(Opcode::Star, &[1]);
-        builder.emit(Opcode::Ldar, &[0]);
-        builder.emit(Opcode::Add, &[1]);
-        builder.emit(Opcode::Return, &[]);
-        builder.finish().ok()?
-    };
-
-    let mut code = [0u8; 64];
-    let total = entry_length as usize + callee_length as usize;
-    code.get_mut(..entry_length as usize)?
-        .copy_from_slice(entry.get(..entry_length as usize)?);
-    code.get_mut(entry_length as usize..total)?
-        .copy_from_slice(callee.get(..callee_length as usize)?);
-
-    let functions = [
-        Function {
-            code_offset: 0,
-            code_length: entry_length,
-            register_count: 1,
-            argument_count: 0,
-            frame_extent: 1,
-            exception_offset: 0,
-            exception_count: 0,
-            safe_point_offset: 0,
-            safe_point_count: 0,
-            context_depth: 4,
-            context_slots: 0,
-            flags: 0,
-        },
-        Function {
-            code_offset: entry_length,
-            code_length: callee_length,
-            register_count: 2,
-            argument_count: 1,
-            frame_extent: 2,
-            exception_offset: 0,
-            exception_count: 0,
-            safe_point_offset: 0,
-            safe_point_count: 0,
-            context_depth: 4,
-            context_slots: 0,
-            flags: 0,
-        },
-    ];
-    UnitWriter::new(&mut storage.image)
-        .write(&functions, &[], &[], code.get(..total)?, &[], &[], 0)
-        .ok()
-}
-
 #[allow(
     clippy::match_same_arms,
-    reason = "each case is an independent assertion and merging arms would hide which one failed"
+    reason = "each exception case (error objects, constructors, unwinding) is its own numbered assertion, so a failure names the case; arms merged because their bodies coincide would hide which one failed"
 )]
 fn run_case(storage: &mut Storage, case: u16) -> bool {
     match case {

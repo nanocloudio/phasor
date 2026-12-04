@@ -29,10 +29,6 @@
 //! A graph that lists one interface wires only the first leg, as before.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -41,22 +37,22 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/register.rs"]
-mod register;
+pub mod register;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use binding::{
     Answer, CallRecord, Cause, CompletionRecord, Disposition, CALL_FRAME, COMPLETION_FRAME,
@@ -70,7 +66,7 @@ const HOST_BINDING: u32 = 0;
 const MAX_BINDINGS: u32 = 17;
 /// Bytes of grants and of the interface list a graph may state, the same
 /// bounds the isolate holds them under.
-use register::GRANTS_BYTES;
+use register::{DECLARED_BYTES, GRANTS_BYTES};
 const INTERFACES_BYTES: usize = register::MAX_INTERFACE * LEGS;
 /// Adapters one router can sit in front of.
 const LEGS: usize = 2;
@@ -158,6 +154,11 @@ struct State {
     /// The grants the isolate was given, in the order that numbers them.
     grants: [u8; GRANTS_BYTES],
     grants_length: usize,
+    /// The embedder interfaces the deployment declares (`declare`), the same
+    /// text the isolate is given; longer than it holds when past
+    /// `DECLARED_BYTES`.
+    declared: [u8; DECLARED_BYTES],
+    declared_length: usize,
 }
 
 fluxor_rt::define_params! {
@@ -186,6 +187,34 @@ fluxor_rt::define_params! {
                 }
             }
         };
+    // The interfaces an embedder serves that the register has no entry for
+    // (`register::declared`). Appended: the packer splits a table longer
+    // than one entry across several under this tag. One that overflows is
+    // marked so, and no member of it is served.
+    3, declare, str_chunked, 0
+        => |s, d, len| {
+            let room = DECLARED_BYTES.saturating_sub(s.declared_length);
+            let taken = if len > room { room } else { len };
+            if taken > 0 {
+                // SAFETY: as for `interface`; `taken` fits what is left.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        d,
+                        s.declared.as_mut_ptr().add(s.declared_length),
+                        taken,
+                    );
+                }
+            }
+            s.declared_length += taken;
+            if len > room {
+                s.declared_length = DECLARED_BYTES + 1;
+            }
+        };
+}
+
+/// The declared interfaces, or none when the table overflowed.
+fn declared(state: &State) -> &[u8] {
+    state.declared.get(..state.declared_length).unwrap_or(&[])
 }
 
 /// Take the graph's parameters, or the defaults where it gave none.
@@ -230,7 +259,8 @@ fn leg_of(state: &State, interface: &[u8]) -> Option<usize> {
 ///
 /// `host` is method 0 on the first leg. Any other binding is the grant at
 /// that position, counted from one; it is served by the leg whose interface
-/// it names, under the member's method in the register.
+/// it names, under the member's method in the register or, for an interface
+/// the deployment declared, in its table.
 fn method_of(state: &State, binding: u32) -> Option<(usize, u32)> {
     if binding == HOST_BINDING {
         return Some((0, 0));
@@ -245,7 +275,8 @@ fn method_of(state: &State, binding: u32) -> Option<(usize, u32)> {
         index += 1;
         if index == binding {
             found = leg_of(state, granted).and_then(|leg| {
-                register::member_of(granted, member).map(|member| (leg, member.method))
+                register::lookup(declared(state), granted, member)
+                    .map(|member| (leg, member.method))
             });
         }
     });

@@ -438,18 +438,6 @@ impl Compiler<'_, '_> {
         }
     }
 
-    /// Copy the instructions in `[from, to)` to the end of the program, which
-    /// is how a counted repetition is built.
-    fn copy_range(&mut self, from: usize, to: usize) -> Result<(), PatternError> {
-        let mut index = from;
-        while index < to {
-            let byte = self.out.get(index).copied().unwrap_or(0);
-            self.emit(byte)?;
-            index += 1;
-        }
-        Ok(())
-    }
-
     /// `Alternative ('|' Alternative)*`
     fn alternation(&mut self) -> Result<(), PatternError> {
         self.depth += 1;

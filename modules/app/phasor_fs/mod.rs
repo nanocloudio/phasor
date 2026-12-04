@@ -13,10 +13,6 @@
 //! resolved, and never anything about the filesystem around the root.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of each"
-)]
 
 use abi::SyscallTable;
 use fluxor_abi as abi;
@@ -25,20 +21,20 @@ use fluxor_rt::*;
 
 #[macro_use]
 #[path = "../../common/entry.rs"]
-mod entry;
+pub mod entry;
 
 #[path = "../../common/binding.rs"]
-mod binding;
+pub mod binding;
 #[path = "../../common/digest.rs"]
-mod digest;
+pub mod digest;
 #[path = "../../common/numeric.rs"]
-mod numeric;
+pub mod numeric;
 #[path = "../../common/softfloat.rs"]
-mod softfloat;
+pub mod softfloat;
 #[path = "../../common/value.rs"]
-mod value;
+pub mod value;
 #[path = "../../common/wire.rs"]
-mod wire;
+pub mod wire;
 
 use binding::{
     Answer, CallRecord, Cause, CompletionRecord, Disposition, CALL_FRAME, COMPLETION_FRAME,
@@ -56,16 +52,6 @@ const IO_BYTES: usize = 1024;
 const STAGE_BYTES: usize = 2 * (COMPLETION_FRAME + PAYLOAD_BYTES);
 /// Files this adapter may hold open at once.
 const OPEN_FILES: usize = 8;
-
-/// The operations the interface offers, as the method numbers the engine's
-/// bindings carry. What a call may do is decided by which binding the
-/// deployment granted, not by anything in the payload.
-/// The provider's "not yet". The `fs` contract makes this a consumer MUST:
-/// treat it as ask-again, never as capability absent. A provider whose
-/// backing volume has not finished attaching has no answer to give, and one
-/// that latched a refusal here would run degraded for the life of the process
-/// and look exactly like a volume that genuinely could not do the thing.
-const EAGAIN: i32 = -11;
 
 const METHOD_READ: u32 = 0;
 const METHOD_WRITE: u32 = 1;
@@ -414,7 +400,7 @@ fn answer(
             // SAFETY: the path is live for its length and the table is the
             // loader's.
             let descriptor = unsafe { provider_open(syscalls, &mut path, path_length, create) };
-            if descriptor == EAGAIN {
+            if descriptor == answer::RETRY {
                 // The volume has not finished attaching. Ask again next step:
                 // the contract forbids reading this as "cannot".
                 state.waiting = Waiting {
@@ -586,7 +572,7 @@ fn read_chunk(
             )
         };
         // What has come stands; "not yet" is only an answer when nothing has.
-        if read == EAGAIN {
+        if read == answer::RETRY {
             return if taken == 0 {
                 Read::NotYet
             } else {
@@ -677,7 +663,7 @@ fn write_all(syscalls: &SyscallTable, descriptor: i32, bytes: &[u8]) -> Done {
             )
         };
         // What went stands; "not yet" is only an answer when nothing has.
-        if rc == EAGAIN {
+        if rc == answer::RETRY {
             if written == 0 {
                 return Done::NotYet;
             }
@@ -721,7 +707,7 @@ fn size_of(syscalls: &SyscallTable, descriptor: i32) -> Done {
             0,
         )
     };
-    if rc == EAGAIN {
+    if rc == answer::RETRY {
         return Done::NotYet;
     }
     if rc != 0 {
@@ -774,7 +760,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // loader's.
             let descriptor =
                 unsafe { provider_open(syscalls, &mut path, held.path_length, held.create) };
-            if descriptor == EAGAIN {
+            if descriptor == answer::RETRY {
                 Done::NotYet
             } else if descriptor < 0 {
                 Done::Failed

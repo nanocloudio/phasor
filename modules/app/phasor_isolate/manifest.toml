@@ -80,6 +80,18 @@ direction    = "input"
 content_type = "OctetStream"
 buffer_size  = 64
 
+# Snapshot values an adapter supplies for the snapshot members of an
+# interface the deployment declares (`declare`): `binding::SnapshotFrame`, a
+# 42-byte frame (name, value, record length) and up to 256 bytes of record,
+# sent whenever the adapter's state changes. Taken only between turns.
+[[ports]]
+name         = "snapshot_in"
+index        = 3
+direction    = "input"
+content_type = "OctetStream"
+buffer_size  = 1024
+required     = false
+
 [[ports]]
 name         = "result_out"
 direction    = "output"
