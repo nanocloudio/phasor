@@ -56,22 +56,26 @@ fn encode_error(error: EvalError, output: &mut [u8]) -> usize {
     required
 }
 
-/// Push what is pending of the result, answering whether it all went.
+/// Push what is pending of the result, answering whether it all went; `Err`
+/// with the port's answer when the port can never take it.
 ///
 /// # Safety
 /// `state.pending_offset..+pending_len` must lie within `state.result`, and
 /// `syscalls` must be the loader's table.
-unsafe fn flush_pending(state: &mut State, syscalls: &SyscallTable) -> bool {
+unsafe fn flush_pending(state: &mut State, syscalls: &SyscallTable) -> Result<bool, i32> {
     if state.pending_len == 0 {
-        return true;
+        return Ok(true);
     }
     let offset = usize::from(state.pending_offset);
     let remaining = usize::from(state.pending_len);
     let written =
         (syscalls.channel_write)(state.result_out, state.result[offset..].as_ptr(), remaining);
+    if written == abi::kernel_abi::answer::INVALID {
+        return Err(written);
+    }
     if written <= 0 {
         state.bp_steps = state.bp_steps.saturating_add(1);
-        return false;
+        return Ok(false);
     }
     let count = usize::try_from(written).unwrap_or(0).min(remaining);
     state.bytes_out = state
@@ -85,10 +89,10 @@ unsafe fn flush_pending(state: &mut State, syscalls: &SyscallTable) -> bool {
         .saturating_sub(u16::try_from(count).unwrap_or(u16::MAX));
     if state.pending_len == 0 {
         state.pending_offset = 0;
-        true
+        Ok(true)
     } else {
         state.bp_steps = state.bp_steps.saturating_add(1);
-        false
+        Ok(false)
     }
 }
 
@@ -119,7 +123,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
 
     if state.phase == 2 {
         return StepReturn::Done;
@@ -127,22 +131,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
     // SAFETY: pending offsets and lengths are maintained within `result` by
     // this module, and the syscall table follows the Fluxor channel ABI.
-    if !unsafe { flush_pending(state, syscalls) } {
-        return StepReturn::Continue;
+    match unsafe { flush_pending(state, syscalls) } {
+        Ok(true) => {}
+        Ok(false) => return StepReturn::Continue,
+        Err(answer) => return StepReturn::error(answer),
     }
     if state.phase == 1 {
-        if state.exit_out >= 0 {
-            let code = 0i32.to_le_bytes();
-            // SAFETY: `code` is a live four-byte buffer and `exit_out` is the
-            // output handle Fluxor resolved for port index 1.
-            let written =
-                unsafe { (syscalls.channel_write)(state.exit_out, code.as_ptr(), code.len()) };
-            if written != i32::try_from(code.len()).unwrap_or(i32::MAX) {
-                return StepReturn::Continue;
-            }
-        }
-        state.phase = 2;
-        return StepReturn::Done;
+        return finish(state, syscalls);
     }
 
     // SAFETY: both channel handles were supplied by Fluxor for this instance.
@@ -219,8 +214,33 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     state.pending_offset = 0;
     state.phase = 1;
     // SAFETY: the just-encoded pending range is within `result`.
-    let _ = unsafe { flush_pending(state, syscalls) };
-    StepReturn::Continue
+    match unsafe { flush_pending(state, syscalls) } {
+        Ok(true) => {}
+        Ok(false) => return StepReturn::Continue,
+        Err(answer) => return StepReturn::error(answer),
+    }
+    finish(state, syscalls)
+}
+
+/// Write the exit code once the result has left, and complete. A refused
+/// write waits for the port to drain, which wakes this module; one the port
+/// can never take faults it.
+fn finish(state: &mut State, syscalls: &SyscallTable) -> StepReturn {
+    if state.exit_out >= 0 {
+        let code = 0i32.to_le_bytes();
+        // SAFETY: `code` is a live four-byte buffer and `exit_out` is the
+        // output handle Fluxor resolved for port index 1.
+        let written =
+            unsafe { (syscalls.channel_write)(state.exit_out, code.as_ptr(), code.len()) };
+        if written == abi::kernel_abi::answer::INVALID {
+            return StepReturn::error(written);
+        }
+        if written != i32::try_from(code.len()).unwrap_or(i32::MAX) {
+            return StepReturn::Continue;
+        }
+    }
+    state.phase = 2;
+    StepReturn::Done
 }
 
 fluxor_rt::wasm_entry!();

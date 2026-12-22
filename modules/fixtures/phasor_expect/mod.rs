@@ -104,8 +104,12 @@ struct State {
     trace: u32,
     /// Steps taken, which the step histogram cannot report.
     steps: u32,
-    /// Hold the source back for this many steps before pushing it.
-    delay: u32,
+    /// Hold the source back for this many milliseconds before pushing it.
+    delay_ms: u32,
+    /// When the hold began, on the wrapping millisecond clock; read only once
+    /// `delay_started`.
+    delay_from_ms: u32,
+    delay_started: bool,
     source_out: i32,
     result_in: i32,
     exit_in: i32,
@@ -186,8 +190,8 @@ fluxor_rt::define_params! {
         };
     5, trace, u32, 0
         => |s, d, len| { s.trace = p_u32(d, len, 0, 0); };
-    6, delay, u32, 0
-        => |s, d, len| { s.delay = p_u32(d, len, 0, 0); };
+    6, delay_ms, u32, 0
+        => |s, d, len| { s.delay_ms = p_u32(d, len, 0, 0); };
     7, assemble, u32, 0
         => |s, d, len| { s.assemble = p_u32(d, len, 0, 0); };
 }
@@ -265,7 +269,6 @@ fn assemble_sum(state: &mut State) -> Option<usize> {
 /// `Continue`. This line is emitted from every step regardless of what the
 /// step returns, so the two are distinguishable.
 fn say(state: &mut State, syscalls: &SyscallTable) {
-    // Counted whether or not it is reported: `delay` is measured in steps.
     state.steps = state.steps.saturating_add(1);
     if state.trace == 0 || !state.steps.is_multiple_of(state.trace) {
         return;
@@ -287,15 +290,15 @@ fn say(state: &mut State, syscalls: &SyscallTable) {
 /// of it; then the header and specifier are written before it in place, the
 /// record leaves, and the port hangs up. Answers `false` while any of that is
 /// still to happen, and `true` once the record has gone or when the graph
-/// wired no such leg.
-fn carry_image(state: &mut State, syscalls: &SyscallTable) -> bool {
+/// wired no such leg; `Err` when the port can never take the record.
+fn carry_image(state: &mut State, syscalls: &SyscallTable) -> Result<bool, wire::Refused> {
     if state.image_in < 0 || state.record_out < 0 || state.record_done {
-        return true;
+        return Ok(true);
     }
     if state.record_length == 0 {
         let lead = RECORD_HEADER + SPECIFIER_BYTES;
         let Some(room) = state.image.get_mut(lead..) else {
-            return false;
+            return Ok(false);
         };
         let staged = wire::stage_stream(
             syscalls,
@@ -305,7 +308,7 @@ fn carry_image(state: &mut State, syscalls: &SyscallTable) -> bool {
             &mut state.image_overflowed,
         );
         if staged != wire::Staged::Complete || state.image_overflowed {
-            return false;
+            return Ok(false);
         }
         // The record is laid out directly in front of the image: the header,
         // the specifier, then the bytes that are already there.
@@ -329,7 +332,7 @@ fn carry_image(state: &mut State, syscalls: &SyscallTable) -> bool {
                 .unwrap_or(&mut []),
             specifier.get(..specifier_length).unwrap_or(&[]),
         ) {
-            return false;
+            return Ok(false);
         }
         state.record_written = start;
         state.record_length = lead + image_length;
@@ -340,13 +343,13 @@ fn carry_image(state: &mut State, syscalls: &SyscallTable) -> bool {
         state.record_out,
         record,
         &mut state.record_written,
-    ) {
-        return false;
+    )? {
+        return Ok(false);
     }
     // SAFETY: the port is this module's own.
     let hung_up = unsafe { dev_channel_set_hup(syscalls, state.record_out) };
     state.record_done = hung_up >= 0;
-    state.record_done
+    Ok(state.record_done)
 }
 
 /// Take the graph's parameters, or the defaults where it gave none.
@@ -405,7 +408,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
     say(state, syscalls);
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
 
     // A fixture that must be observed cannot start before the observer
     // exists. On a board whose serial console is dead, the only log channel
@@ -415,13 +418,23 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // every line that said so, the scheduler's own `done` included, was
     // written to a channel that was not there yet. Nothing was wrong with
     // the engine; the evidence was being posted to an address that did not
-    // exist. `delay` holds the source back until the wire is up.
-    //
-    // It is counted in steps rather than milliseconds because a step is what
-    // this module gets and what it can count; the graph converts, knowing its
-    // own tick.
-    if state.steps <= state.delay {
-        return StepReturn::Continue;
+    // exist. `delay_ms` holds the source back until the wire is up, on a
+    // window this module arms for the end of the hold.
+    if state.delay_ms != 0 {
+        // SAFETY: one call through the loader's table, no arguments.
+        let now = unsafe { dev_millis(syscalls) } as u32;
+        if !state.delay_started {
+            state.delay_started = true;
+            state.delay_from_ms = now;
+        }
+        let waited = now.wrapping_sub(state.delay_from_ms);
+        if waited < state.delay_ms {
+            let left = state.delay_ms - waited;
+            // SAFETY: as above.
+            unsafe { dev_wake_in(syscalls, left.saturating_mul(1000)) };
+            return StepReturn::Continue;
+        }
+        state.delay_ms = 0;
     }
 
     if state.phase == 2 {
@@ -440,13 +453,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         } else {
             state.source.get(..state.source_length).unwrap_or(&[])
         };
-        if !wire::push_progress(
+        match wire::push_progress(
             syscalls,
             state.source_out,
             source,
             &mut state.source_written,
         ) {
-            return StepReturn::Continue;
+            Ok(true) => {}
+            Ok(false) => return StepReturn::Continue,
+            Err(refused) => return refused.into(),
         }
         // The stream is whole: the hang-up is what tells the compiler so, and
         // this module stays to read what comes back.
@@ -461,8 +476,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
     // A module's image goes round through the linker before anything can
     // come back.
-    if !carry_image(state, syscalls) {
-        return StepReturn::Continue;
+    match carry_image(state, syscalls) {
+        Ok(true) => {}
+        Ok(false) => return StepReturn::Continue,
+        Err(refused) => return refused.into(),
     }
 
     // The result is one stream; the exit status is one little-endian word.

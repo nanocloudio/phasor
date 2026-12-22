@@ -323,20 +323,21 @@ const COLLECTION_HEADROOM: u32 = (ARENA_BYTES / 16) as u32;
 /// A budget is what makes a run answerable rather than open-ended, so it is a
 /// parameter: a graph that runs bigger programs says so.
 const STEPS: u32 = 20_000_000;
-/// Steps a call may wait for an answer before the isolate times it out, when
-/// the graph names no other number. A provider that never answers must not
-/// hold a task open forever, and a deployment that knows its providers says
-/// how long waiting is reasonable.
-const WAIT_LIMIT: u32 = 5_000;
+/// Milliseconds a task may wait with a call outstanding and nothing else to
+/// do before the isolate times its calls out, when the graph names no other
+/// number. A provider that never answers must not hold a task open forever,
+/// and a deployment that knows its providers says how long waiting is
+/// reasonable.
+const WAIT_LIMIT_MS: u32 = 5_000;
 
-/// Default for `empty_wait`: steps a hung-up empty image stream is given
-/// before it is taken at its word.
+/// Default for `empty_wait_ms`: milliseconds a hung-up empty image stream is
+/// given before it is taken at its word.
 ///
 /// Small on purpose, and the same value `phasor_compile` uses. Every real
-/// producer writes within a few steps of the graph settling, so this is
-/// imperceptible; it exists only to outlast a channel that reports hung-up
-/// before its producer has written, which bcm2712 does.
-const EMPTY_WAIT_STEPS: u32 = 64;
+/// producer writes within a few milliseconds of the graph settling, so this
+/// is imperceptible; it exists only to outlast a channel that reports
+/// hung-up before its producer has written, which bcm2712 does.
+const EMPTY_WAIT_MS: u32 = 64;
 /// One control record: a kind, three bytes of padding, and a value.
 /// Kind 1 asks the task to stop at its next safe point; kind 2 sets the
 /// deadline, in the host's own time units; kind 3 reports the current time in
@@ -598,8 +599,9 @@ const SEED_REQUEST: u64 = u64::MAX - 64;
 /// own calls take. Answers whether the drawing is over: it is at once when
 /// the task is not surfaced or holds no entropy grant, and a refused draw
 /// ends it without a seed, so the task runs with no `crypto` rather than one
-/// keyed by less than it should be.
-fn draw_seed(state: &mut State, syscalls: &SyscallTable) -> bool {
+/// keyed by less than it should be. `Err` when the call port can never take
+/// the call.
+fn draw_seed(state: &mut State, syscalls: &SyscallTable) -> Result<bool, wire::Refused> {
     let name = capability::name_of(b"wasi:random/random", b"random");
     let binding = if state.surface {
         binding_of(state, name)
@@ -608,15 +610,15 @@ fn draw_seed(state: &mut State, syscalls: &SyscallTable) -> bool {
     };
     let Some(binding) = binding else {
         state.seed_done = true;
-        return true;
+        return Ok(true);
     };
     if state.call_out < 0 || state.completion_in < 0 {
         state.seed_done = true;
-        return true;
+        return Ok(true);
     }
     if usize::from(state.seed_taken) == state.seed.len() {
         state.seed_done = true;
-        return true;
+        return Ok(true);
     }
     let request = SEED_REQUEST + u64::from(state.seed_taken);
     if !state.seed_asked {
@@ -635,28 +637,28 @@ fn draw_seed(state: &mut State, syscalls: &SyscallTable) -> bool {
             .get_mut(at..at + CALL_FRAME)
             .is_some_and(|room| copy_into(room, &frame));
         if !staged {
-            return false;
+            return Ok(false);
         }
         state.wire.staged = at + CALL_FRAME;
         state.seed_asked = true;
     }
-    push_calls(state, syscalls);
+    push_calls(state, syscalls)?;
     pull_completion(state, syscalls);
     if !state.wire.ready {
-        return false;
+        return Ok(false);
     }
     state.wire.ready = false;
     state.wire.filled = 0;
     let Some(record) = CompletionRecord::decode(&state.wire.completion) else {
         state.seed_done = true;
-        return true;
+        return Ok(true);
     };
     if record.request != request {
         // Not this draw's answer: nothing else is out before the task starts.
-        return false;
+        return Ok(false);
     }
     state.seed_asked = false;
-    match (record.disposition, record.answer) {
+    Ok(match (record.disposition, record.answer) {
         (Disposition::Fulfilled, Answer::Number(value)) => {
             if let Some(word) = state.seed.get_mut(usize::from(state.seed_taken)) {
                 *word = crate::value::to_uint32(value);
@@ -670,7 +672,7 @@ fn draw_seed(state: &mut State, syscalls: &SyscallTable) -> bool {
             state.seed_done = true;
             true
         }
-    }
+    })
 }
 
 /// One granted member as the surface places it: the global it goes under,
@@ -822,8 +824,11 @@ struct Wire {
     payload_length: usize,
     frame_ready: bool,
     ready: bool,
-    /// Steps this isolate has waited with a call outstanding and nothing to do.
-    waited: u32,
+    /// Since when this isolate has waited with a call outstanding and
+    /// nothing to do, on the wrapping millisecond clock; read only while
+    /// `waiting`.
+    wait_from_ms: u32,
+    waiting: bool,
 }
 
 #[repr(C)]
@@ -845,7 +850,7 @@ struct State {
     exit_out: i32,
     control_in: i32,
     steps: u32,
-    call_wait: u32,
+    call_wait_ms: u32,
     /// What this deployment granted, as the graph named it: a list of
     /// `<interface>#<member>` separated by commas. An image may require
     /// nothing that is not here.
@@ -947,11 +952,16 @@ struct State {
     has_diagnostic: bool,
     diagnostic_written: usize,
     phase: u8,
-    /// Steps a hung-up EMPTY image stream is read as "not yet" before it is
-    /// read as an empty image. See the wait in `module_step`.
-    empty_wait: u32,
-    /// How many of those steps have passed.
-    empty_waited: u32,
+    /// Milliseconds a hung-up EMPTY image stream is read as "not yet" before
+    /// it is read as an empty image. See the wait in `module_step`.
+    empty_wait_ms: u32,
+    /// When that wait began, on the wrapping millisecond clock; read only
+    /// once `empty_started`.
+    empty_from_ms: u32,
+    empty_started: bool,
+    /// The last advance moved the task, or left a collection open: there is
+    /// work for the next pass whether or not anything arrives.
+    busy: bool,
     /// Emit one `[iso]` line every `trace` steps; 0 is silent.
     trace: u32,
     /// Steps taken, which the step histogram cannot report.
@@ -1255,6 +1265,9 @@ fn advance(state: &mut State) -> Advance {
         units[0] = unit;
     }
     let steps = state.steps;
+    // SAFETY: the table pointer was checked non-null by the step.
+    let now_ms = unsafe { dev_millis(&*state.syscalls) } as u32;
+    state.busy = false;
     let policy = policy(state);
     let metering = agent::Metering {
         policy: &policy,
@@ -1354,6 +1367,7 @@ fn advance(state: &mut State) -> Advance {
                     outcome = Advance::Failed;
                 }
                 if outcome == Advance::Failed || machine.collecting() {
+                    state.busy = outcome != Advance::Failed;
                     state.collections = machine.collections();
                     // SAFETY: as above.
                     body_to = unsafe { dev_micros(&*syscalls) };
@@ -1565,8 +1579,10 @@ fn advance(state: &mut State) -> Advance {
             // wait, every outstanding call is timed out here, which the program sees as
             // an ordinary rejection saying why.
             if outcome == Advance::Running && !progressed && bindings_in_flight(machine) > 0 {
-                state.wire.waited = state.wire.waited.saturating_add(1);
-                if state.wire.waited > state.call_wait {
+                if !state.wire.waiting {
+                    state.wire.waiting = true;
+                    state.wire.wait_from_ms = now_ms;
+                } else if now_ms.wrapping_sub(state.wire.wait_from_ms) >= state.call_wait_ms {
                     let mut requests = [0u64; PENDING_COUNT];
                     let count = machine.outstanding(&mut requests);
                     for &request in requests.get(..count).unwrap_or(&[]) {
@@ -1578,10 +1594,12 @@ fn advance(state: &mut State) -> Advance {
                             answer: Answer::None,
                         });
                     }
-                    state.wire.waited = 0;
+                    // The rejections queue reactions, which run next pass.
+                    progressed = true;
+                    state.wire.waiting = false;
                 }
             } else if progressed {
-                state.wire.waited = 0;
+                state.wire.waiting = false;
             }
 
             // The task is finished when its body has run, the value it produced is not
@@ -1625,6 +1643,7 @@ fn advance(state: &mut State) -> Advance {
             // A turn is open while the body runs or a reaction waits: until
             // both are over, a snapshot value that arrives waits too.
             state.turn_open = !state.body_done || !queue_idle(machine);
+            state.busy = progressed || machine.collecting();
             state.fuel_spent = u64::from(steps).saturating_sub(machine.fuel());
             state.collections = machine.collections();
             // SAFETY: as above.
@@ -1795,8 +1814,8 @@ fluxor_rt::define_params! {
     1, steps, u32, 20_000_000
         => |s, d, len| { s.steps = p_u32(d, len, 0, STEPS); };
 
-    2, call_wait, u32, 5_000
-        => |s, d, len| { s.call_wait = p_u32(d, len, 0, WAIT_LIMIT); };
+    2, call_wait_ms, u32, 5_000
+        => |s, d, len| { s.call_wait_ms = p_u32(d, len, 0, WAIT_LIMIT_MS); };
 
     3, grants, str, 0
         => |s, d, len| {
@@ -1814,8 +1833,8 @@ fluxor_rt::define_params! {
     4, trace, u32, 0
         => |s, d, len| { s.trace = p_u32(d, len, 0, 0); };
 
-    5, empty_wait, u32, EMPTY_WAIT_STEPS
-        => |s, d, len| { s.empty_wait = p_u32(d, len, 0, EMPTY_WAIT_STEPS); };
+    5, empty_wait_ms, u32, EMPTY_WAIT_MS
+        => |s, d, len| { s.empty_wait_ms = p_u32(d, len, 0, EMPTY_WAIT_MS); };
 
     6, surface, u8, 0
         => |s, d, len| { s.surface = p_u8(d, len, 0, 0) != 0; };
@@ -1948,7 +1967,9 @@ fn say(state: &mut State, syscalls: &SyscallTable) {
     }
     state.trace_steps = state.trace_steps.saturating_add(1);
     // Every step from the moment an image is staged, whatever the rate asks
-    // for, and the rate only while there is nothing to run.
+    // for, and the rate for the steps before it. The rate counts steps, not
+    // time: a module that waits is not stepped, so a line samples activity
+    // and keeps nothing awake.
     //
     // This module completes a whole program in ONE advance call: a
     // 60,000-iteration loop retired 6.6M instructions in a single step on
@@ -1960,8 +1981,7 @@ fn say(state: &mut State, syscalls: &SyscallTable) {
     //
     // `image_length > 0` while still in phase 0 is the staging step, which
     // is the last one before execution. Tracing from there gives a tight
-    // bracket without putting a line on the wire for every step of a wait
-    // that can be tens of thousands of them.
+    // bracket without putting a line on the wire for every step before it.
     //
     // A surfaced task is the exception: it is an event loop, in the running
     // phase for as long as the board is up, so "every step while running"
@@ -2324,14 +2344,14 @@ fn stage_image(state: &mut State, syscalls: &SyscallTable) -> bool {
 
 /// Push staged call frames out, whole frames first: a partial record is not a
 /// record, but the port is a byte stream and may take it in pieces.
-fn push_calls(state: &mut State, syscalls: &SyscallTable) {
+fn push_calls(state: &mut State, syscalls: &SyscallTable) -> Result<(), wire::Refused> {
     wire::push_staged(
         syscalls,
         state.call_out,
         &state.wire.calls,
         &mut state.wire.staged,
         &mut state.wire.written,
-    );
+    )
 }
 
 /// Take one completion frame off the port, in whatever pieces it arrives.
@@ -2395,6 +2415,36 @@ pub extern "C" fn module_drain(state: *mut u8) -> i32 {
     0
 }
 
+/// Answer `Continue` with the next pass asked for: the step handed on to work
+/// that nothing will arrive to wake.
+fn next(syscalls: &SyscallTable) -> StepReturn {
+    // SAFETY: the table is the one the loader handed this module.
+    unsafe { dev_wake_self(syscalls) };
+    StepReturn::Continue
+}
+
+/// Arm the window that times out the task's calls, while it waits on them
+/// with nothing else to do. Their answers arrive on `completion_in` and wake
+/// the isolate by themselves.
+fn arm_call_wait(state: &State, syscalls: &SyscallTable) {
+    if !state.wire.waiting {
+        return;
+    }
+    // SAFETY: each call goes through the loader's table; the clock takes no
+    // argument.
+    unsafe {
+        let now = dev_millis(syscalls) as u32;
+        let left = state
+            .call_wait_ms
+            .saturating_sub(now.wrapping_sub(state.wire.wait_from_ms));
+        if left == 0 {
+            dev_wake_self(syscalls);
+        } else {
+            dev_wake_in(syscalls, left.saturating_mul(1000));
+        }
+    }
+}
+
 #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
@@ -2414,7 +2464,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
     say(state, syscalls);
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
 
     if state.phase == 3 {
         return StepReturn::Done;
@@ -2424,14 +2474,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.phase == 0 {
         if !state.preloaded {
             match load_program(state, syscalls) {
-                Program::Pending => return StepReturn::Continue,
+                Program::Pending => return next(syscalls),
                 Program::Loaded => {}
                 Program::Refused(diagnostic) => {
                     state.diagnostic = diagnostic.encode();
                     state.has_diagnostic = true;
                     state.failed = true;
                     state.phase = 2;
-                    return StepReturn::Continue;
+                    return next(syscalls);
                 }
                 // No parameter and no program: the image comes on the
                 // stream, or from nowhere.
@@ -2456,7 +2506,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             state.has_diagnostic = true;
             state.failed = true;
             state.phase = 2;
-            return StepReturn::Continue;
+            return next(syscalls);
         }
         // Every binding the image says it requires must be one the deployment
         // granted, or the image is refused whole. A program never starts and
@@ -2469,7 +2519,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             state.has_diagnostic = true;
             state.failed = true;
             state.phase = 2;
-            return StepReturn::Continue;
+            return next(syscalls);
         }
         if image_bytes(state).map_or(0, <[u8]>::len) == 0 {
             // Zero bytes is not an image, and a hang-up on an empty stream is
@@ -2484,13 +2534,23 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             //
             // The wait is bounded for the same reason the compiler's is: a
             // graph that really does hand the isolate an empty image must
-            // get an outcome rather than a hang.
-            if state.empty_waited < state.empty_wait {
-                state.empty_waited = state.empty_waited.saturating_add(1);
+            // get an outcome rather than a hang. An image that arrives in
+            // the meantime wakes the isolate; the window ends the wait.
+            // SAFETY: one call through the loader's table, no arguments.
+            let now = unsafe { dev_millis(syscalls) } as u32;
+            if !state.empty_started {
+                state.empty_started = true;
+                state.empty_from_ms = now;
+            }
+            let waited = now.wrapping_sub(state.empty_from_ms);
+            if waited < state.empty_wait_ms {
+                let left = state.empty_wait_ms - waited;
+                // SAFETY: as above.
+                unsafe { dev_wake_in(syscalls, left.saturating_mul(1000)) };
                 return StepReturn::Continue;
             }
             state.phase = 2;
-            return StepReturn::Continue;
+            return next(syscalls);
         }
         // The realm first, a stage a step, so that no step builds more of it
         // than a cooperative scheduler can wait for.
@@ -2499,13 +2559,23 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 state.failed = true;
                 state.phase = 2;
             }
-            return StepReturn::Continue;
+            return next(syscalls);
         }
         // Then a seed, for a surfaced task with an entropy grant: the program
         // may ask for randomness in the call, so the generator it draws from
         // is keyed before it runs.
-        if !state.seed_done && !draw_seed(state, syscalls) {
-            return StepReturn::Continue;
+        // A draw that is out waits for its answer on `completion_in`; one
+        // that has just been taken asks for the next pass to send the next.
+        let drawn = state.seed_done
+            || match draw_seed(state, syscalls) {
+                Ok(drawn) => drawn,
+                Err(refused) => return refused.into(),
+            };
+        if !drawn {
+            if state.seed_asked {
+                return StepReturn::Continue;
+            }
+            return next(syscalls);
         }
         // SAFETY: the table is the loader's, live for the module's lifetime.
         let began = unsafe { dev_micros(syscalls) };
@@ -2518,14 +2588,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if !started {
             state.failed = true;
             state.phase = 2;
-            return StepReturn::Continue;
+            return next(syscalls);
         }
         state.phase = 1;
-        return StepReturn::Continue;
+        return next(syscalls);
     }
 
     if state.phase == 1 {
-        push_calls(state, syscalls);
+        if let Err(refused) = push_calls(state, syscalls) {
+            return refused.into();
+        }
         // Between turns, the values the next one reads; then the answer that
         // starts it.
         take_snapshots(state, syscalls);
@@ -2562,7 +2634,16 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             drain_printed(state, syscalls);
         }
         match advanced {
-            Advance::Running => return StepReturn::Continue,
+            // Work left for the next pass asks for it; a task waiting only on
+            // its calls is woken by their answers, or by the window that
+            // times them out.
+            Advance::Running => {
+                if state.busy {
+                    return next(syscalls);
+                }
+                arm_call_wait(state, syscalls);
+                return StepReturn::Continue;
+            }
             Advance::Done => state.phase = 2,
             Advance::Rejected => {
                 state.rejected = true;
@@ -2573,34 +2654,39 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 state.phase = 2;
             }
         }
-        return StepReturn::Continue;
+        return next(syscalls);
     }
 
     if state.phase == 2 {
         let result = state.result.get(..state.result_length).unwrap_or(&[]);
-        if state.result_out >= 0
-            && !wire::push_progress(
+        if state.result_out >= 0 {
+            match wire::push_progress(
                 syscalls,
                 state.result_out,
                 result,
                 &mut state.result_written,
-            )
-        {
-            return StepReturn::Continue;
+            ) {
+                Ok(true) => {}
+                Ok(false) => return StepReturn::Continue,
+                Err(refused) => return refused.into(),
+            }
         }
-        if state.has_diagnostic
-            && state.diagnostic_out >= 0
-            && !wire::push_progress(
+        if state.has_diagnostic && state.diagnostic_out >= 0 {
+            match wire::push_progress(
                 syscalls,
                 state.diagnostic_out,
                 &state.diagnostic,
                 &mut state.diagnostic_written,
-            )
-        {
-            return StepReturn::Continue;
+            ) {
+                Ok(true) => {}
+                Ok(false) => return StepReturn::Continue,
+                Err(refused) => return refused.into(),
+            }
         }
-        if !wire::push_exit(syscalls, state.exit_out, state.failed || state.rejected) {
-            return StepReturn::Continue;
+        match wire::push_exit(syscalls, state.exit_out, state.failed || state.rejected) {
+            Ok(true) => {}
+            Ok(false) => return StepReturn::Continue,
+            Err(refused) => return refused.into(),
         }
         if state.result_out < 0 {
             log_outcome(state, syscalls);

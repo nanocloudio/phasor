@@ -1,9 +1,9 @@
 //! A fed clock, for tests of `phasor_time`'s `source: frame`.
 //!
 //! Sends each time in `times` (a comma list of microseconds) as one FMP
-//! `clock.time` message on `clock_out`, `every` steps apart, the first at
-//! once. After the last it sends nothing and keeps running: the feed has
-//! stopped, and a wait on the fed clock past the last time never completes.
+//! `clock.time` message on `clock_out`, `every_ms` milliseconds apart, the
+//! first at once. After the last it completes: the feed has stopped, and a
+//! wait on the fed clock past the last time never completes.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -31,10 +31,12 @@ struct State {
     times_length: usize,
     /// Where the next time starts in `times`.
     cursor: usize,
-    /// Steps between two times.
-    every: u32,
-    /// Steps until the next one.
-    wait: u32,
+    /// Milliseconds between two times.
+    every_ms: u32,
+    /// When the next time is due, on the wrapping millisecond clock; read
+    /// only once one has been sent.
+    due_ms: u32,
+    sent: bool,
 }
 
 fluxor_rt::define_params! {
@@ -50,8 +52,8 @@ fluxor_rt::define_params! {
                 unsafe { core::ptr::copy_nonoverlapping(d, s.times.as_mut_ptr(), taken) };
             }
         };
-    2, every, u32, 100
-        => |s, d, len| { s.every = p_u32(d, len, 0, 100); };
+    2, every_ms, u32, 10
+        => |s, d, len| { s.every_ms = p_u32(d, len, 0, 10); };
 }
 
 /// Take the graph's parameters, or the defaults where it gave none.
@@ -104,28 +106,54 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     // SAFETY: stored by `module_new`, live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
-    if state.wait > 0 {
-        state.wait -= 1;
+    announce_ready!(state, syscalls);
+    // SAFETY: one call through the loader's table, with no arguments.
+    let now = unsafe { dev_millis(syscalls) } as u32;
+    if state.sent && (now.wrapping_sub(state.due_ms) as i32) < 0 {
+        // SAFETY: as above.
+        unsafe {
+            dev_wake_in(
+                syscalls,
+                state.due_ms.wrapping_sub(now).saturating_mul(1000),
+            )
+        };
         return StepReturn::Continue;
     }
     let length = state.times_length.min(TIMES_BYTES);
-    if let Some((time, after)) = next_time(&state.times[..length], state.cursor) {
-        let payload = time.to_le_bytes();
-        // SAFETY: `payload` is valid for its 8 bytes.
-        let written = unsafe {
-            msg_write(
-                syscalls,
-                state.clock_out,
-                CLOCK_TIME,
-                payload.as_ptr(),
-                payload.len() as u16,
-            )
-        };
-        // A full channel takes the same time again next step.
-        if written >= 0 {
-            state.cursor = after;
-            state.wait = state.every;
+    let Some((time, after)) = next_time(&state.times[..length], state.cursor) else {
+        return StepReturn::Done;
+    };
+    let payload = time.to_le_bytes();
+    // SAFETY: `payload` is valid for its 8 bytes.
+    let written = unsafe {
+        msg_write(
+            syscalls,
+            state.clock_out,
+            CLOCK_TIME,
+            payload.as_ptr(),
+            payload.len() as u16,
+        )
+    };
+    // A full channel takes the same time again once it drains: the refused
+    // write is what wakes this module. Any other refusal is for good.
+    if written == abi::kernel_abi::answer::RETRY {
+        return StepReturn::Continue;
+    }
+    if written < 0 {
+        return StepReturn::error(written);
+    }
+    state.cursor = after;
+    if next_time(&state.times[..length], state.cursor).is_none() {
+        return StepReturn::Done;
+    }
+    state.sent = true;
+    state.due_ms = now.wrapping_add(state.every_ms);
+    // SAFETY: as above.
+    unsafe {
+        if state.every_ms == 0 {
+            dev_wake_self(syscalls);
+        } else {
+            dev_wake_in(syscalls, state.every_ms.saturating_mul(1000));
         }
     }
     StepReturn::Continue

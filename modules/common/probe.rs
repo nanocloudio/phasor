@@ -44,6 +44,9 @@ pub fn report(out: &mut [u8; 64], name: &[u8], count: u16, failures: u16, first:
 ///
 /// Completing is the pass signal for a graph with no port to report on; a
 /// failure is a module error (`-3`), which the kernel reports either way.
+/// A report or exit code the port refused waits for the port to drain: the
+/// refused write is what wakes the probe again. One the port can never take
+/// faults the probe with the port's answer.
 pub fn step(
     progress: &mut Progress,
     sys: &SyscallTable,
@@ -68,6 +71,10 @@ pub fn step(
             }
         }
         progress.case = progress.case.saturating_add(1);
+        // A probe has no input to wake it: it asks for the next pass.
+        // SAFETY: the table is the one the loader handed this module, live
+        // for the module's lifetime.
+        unsafe { fluxor_rt::dev_wake_self(sys) };
         return fluxor_rt::StepReturn::Continue;
     }
 
@@ -83,15 +90,19 @@ pub fn step(
                 progress.failures,
                 progress.first_failure,
             );
-            if !wire::push_whole(sys, report_out, line.get(..length).unwrap_or(&[])) {
-                return fluxor_rt::StepReturn::Continue;
+            match wire::push_whole(sys, report_out, line.get(..length).unwrap_or(&[])) {
+                Ok(true) => {}
+                Ok(false) => return fluxor_rt::StepReturn::Continue,
+                Err(refused) => return refused.into(),
             }
         }
         progress.phase = 1;
     }
 
-    if !wire::push_exit(sys, exit_out, progress.failures != 0) {
-        return fluxor_rt::StepReturn::Continue;
+    match wire::push_exit(sys, exit_out, progress.failures != 0) {
+        Ok(true) => {}
+        Ok(false) => return fluxor_rt::StepReturn::Continue,
+        Err(refused) => return refused.into(),
     }
     progress.phase = 2;
     if progress.failures == 0 {

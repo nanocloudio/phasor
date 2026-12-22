@@ -125,7 +125,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
     if state.phase == 2 {
         return StepReturn::Done;
     }
@@ -160,9 +160,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
     // Write what there is to write, in whatever pieces the ports take.
     let result = state.result.get(..state.result_length).unwrap_or(&[]);
-    let _ = wire::push_progress(syscalls, state.stdout, result, &mut state.result_written);
+    if let Err(refused) =
+        wire::push_progress(syscalls, state.stdout, result, &mut state.result_written)
+    {
+        return refused.into();
+    }
     let report = state.report.get(..state.report_length).unwrap_or(&[]);
-    let _ = wire::push_progress(syscalls, state.stderr, report, &mut state.report_written);
+    if let Err(refused) =
+        wire::push_progress(syscalls, state.stderr, report, &mut state.report_written)
+    {
+        return refused.into();
+    }
 
     // The run is over when what produced a result has hung up and everything
     // there was to write has been written. A diagnostic port is not waited on:
@@ -178,8 +186,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         return StepReturn::Continue;
     }
 
-    if !wire::push_exit(syscalls, state.exit_out, state.failed) {
-        return StepReturn::Continue;
+    match wire::push_exit(syscalls, state.exit_out, state.failed) {
+        Ok(true) => {}
+        Ok(false) => return StepReturn::Continue,
+        Err(refused) => return refused.into(),
     }
     state.phase = 2;
     StepReturn::Done

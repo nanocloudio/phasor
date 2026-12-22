@@ -128,9 +128,9 @@ use vm::{Compiled, Completion, EvalRequest, Frame, ModuleInstance, Progress, Sav
 
 // ---------------------------------------------------------------- the edge
 
-/// Steps to wait for the argv record before running with none: `cli_in`
-/// emits it early, and an empty argv never arrives at all.
-const ARGV_WAIT: u32 = 2000;
+/// Milliseconds to wait for the argv record before running with none:
+/// `cli_in` emits it early, and an empty argv never arrives at all.
+const ARGV_WAIT_MS: u32 = 200;
 const ARGV_CAPACITY: usize = 8192;
 const MAX_ARGV: usize = 32;
 /// Bytes of standard input staged per step.
@@ -204,8 +204,9 @@ const STEPS_DEFAULT: u64 = 100_000_000;
 /// Instructions per module step.
 const SLICE: u64 = 1 << 14;
 const JOB_SLICE: u32 = 64;
-/// Idle steps with a call outstanding before the shell times it out.
-const CALL_WAIT: u32 = 20_000;
+/// Milliseconds a task may wait with a call outstanding and nothing else to
+/// do before the shell times its calls out.
+const CALL_WAIT_MS: u32 = 20_000;
 const TRACE: u64 = 0x5041_5348_4f52_0002;
 
 // ------------------------------------------------------------- the grants
@@ -342,7 +343,10 @@ struct State {
 
     mode: u8,
     phase: u8,
-    waited: u32,
+    /// When the wait for the argv record began, on the wrapping millisecond
+    /// clock; read only once `argv_started`.
+    argv_from_ms: u32,
+    argv_started: bool,
     steps: u64,
     /// The interfaces granted, as `GRANT_*` kinds.
     grants: [u8; MAX_GRANTS],
@@ -377,9 +381,20 @@ struct State {
     /// input, so its value is not echoed.
     running_facade: bool,
     /// Whether a fresh snapshot has been taken for the task about to run,
-    /// whether one has been asked for, and what the last one said.
+    /// and whether one has been asked for.
     snapshot_ready: bool,
     snapshot_asked: bool,
+    /// Whether the request in flight was asked after the last answer the
+    /// program waited for, so its reading is no older than that answer.
+    snapshot_asked_current: bool,
+    /// Whether `snapshot_value` was read after the last answer the program
+    /// waited for: the only reading a task resuming at that answer may run
+    /// on.
+    snapshot_current: bool,
+    /// Set while `advance` only settles the answers that have arrived and
+    /// runs nothing: the task is held for a fresh reading that waits behind
+    /// one of them on the clock's own wire.
+    apply_only: bool,
     /// The seed `crypto.getRandomValues` and `Math.random` are keyed with when
     /// entropy is granted: eight words drawn from the entropy adapter before
     /// anything runs, as the isolate draws them. A program asks for random
@@ -398,9 +413,6 @@ struct State {
     /// this the same program reports a different elapsed time depending on
     /// which step the answer happened to land on.
     task_clock: f64,
-    /// Whether any reading has ever arrived. Until one has, a task has
-    /// nothing to run on and waits unconditionally.
-    snapshot_seen: bool,
 
     arec: [u8; ARGV_CAPACITY],
     arec_length: usize,
@@ -489,10 +501,19 @@ struct State {
     body_done: bool,
     current_unit: u32,
     result_value: Value,
-    /// Idle steps with a call outstanding.
-    call_waited: u32,
+    /// Since when the task has waited with a call outstanding and nothing
+    /// else to do, on the wrapping millisecond clock; read only while
+    /// `call_waiting`.
+    call_wait_from_ms: u32,
+    call_waiting: bool,
+    /// The last advance moved the task: there is work for the next pass
+    /// whether or not anything arrives.
+    busy: bool,
     /// The last task failed: the exit status says so.
     failed: bool,
+    /// The answer of a write a port refused for good, or 0: the step that
+    /// meets it faults the shell with it.
+    refused: i32,
 }
 
 /// What one step of the task did.
@@ -534,15 +555,15 @@ fn out_room(out: &Out) -> usize {
     out.bytes.len().saturating_sub(out.staged)
 }
 
-fn flush_out(out: &mut Out, port: i32, syscalls: &SyscallTable) -> bool {
+fn flush_out(out: &mut Out, port: i32, syscalls: &SyscallTable) -> Result<bool, wire::Refused> {
     wire::push_staged(
         syscalls,
         port,
         &out.bytes,
         &mut out.staged,
         &mut out.written,
-    );
-    out.staged == 0
+    )?;
+    Ok(out.staged == 0)
 }
 
 /// Render a diagnostic as the edge does: `phasor: <name> at <span>`.
@@ -1123,12 +1144,16 @@ impl<'u> InPlace<'_, 'u, '_> {
 /// Bring the machine up over the session's storage and run one slice of the
 /// current task.
 fn advance(state: &mut State) -> Advance {
+    // SAFETY: the table pointer was checked non-null by the step.
+    let now_ms = unsafe { dev_millis(&*state.syscalls) } as u32;
+    state.busy = false;
     let policy = policy(state);
     let grants = state.grants;
     let grant_count = state.grant_count;
     // The reading this whole task runs on, latched at its boundary.
     let task_clock = state.task_clock;
     let running_facade = state.running_facade;
+    let apply_only = state.apply_only;
     let starting = state.task_starting;
     let current = state.current_unit;
     let mode = state.mode;
@@ -1359,6 +1384,9 @@ fn advance(state: &mut State) -> Advance {
             }
             grant += 1;
         }
+        if apply_only {
+            return Advance::Running;
+        }
 
         let mut outcome = Advance::Running;
         if !state.body_done {
@@ -1482,8 +1510,10 @@ fn advance(state: &mut State) -> Advance {
 
         // A provider that never answers must not hold the shell open.
         if outcome == Advance::Running && !progressed && machine.in_flight() > 0 {
-            state.call_waited = state.call_waited.saturating_add(1);
-            if state.call_waited > CALL_WAIT {
+            if !state.call_waiting {
+                state.call_waiting = true;
+                state.call_wait_from_ms = now_ms;
+            } else if now_ms.wrapping_sub(state.call_wait_from_ms) >= CALL_WAIT_MS {
                 let mut requests = [0u64; PENDING_COUNT];
                 let count = machine.outstanding(&mut requests);
                 for &request in requests.get(..count).unwrap_or(&[]) {
@@ -1495,10 +1525,12 @@ fn advance(state: &mut State) -> Advance {
                         answer: Answer::None,
                     });
                 }
-                state.call_waited = 0;
+                // The rejections queue reactions, which run next pass.
+                progressed = true;
+                state.call_waiting = false;
             }
         } else if progressed {
-            state.call_waited = 0;
+            state.call_waiting = false;
         }
 
         // The input is done when its body has run, its value is settled, and
@@ -1539,6 +1571,7 @@ fn advance(state: &mut State) -> Advance {
                 }
             }
         }
+        state.busy = progressed;
         outcome
     };
 
@@ -1585,7 +1618,7 @@ fn begin_task(state: &mut State, unit: u32) {
     state.task_starting = true;
     state.task_running = true;
     state.body_done = false;
-    state.call_waited = 0;
+    state.call_waiting = false;
     state.result_value = Value::UNDEFINED;
 }
 
@@ -1667,15 +1700,18 @@ fn push_grant_narrowing(state: &mut State, syscalls: &SyscallTable) {
                     payload: digest::Digest([0u8; 32]),
                 };
                 let frame = record.encode();
-                let mut written = 0usize;
-                if wire::push_progress(syscalls, port, &frame, &mut written) {
-                    let mut body = 0usize;
-                    let _ = wire::push_progress(
+                let pushed = match wire::push_whole(syscalls, port, &frame) {
+                    Ok(true) => wire::push_whole(
                         syscalls,
                         port,
                         state.grant_origins.get(..length).unwrap_or(&[]),
-                        &mut body,
-                    );
+                    )
+                    .map(|_| ()),
+                    Ok(false) => Ok(()),
+                    Err(refused) => Err(refused),
+                };
+                if let Err(wire::Refused(answer)) = pushed {
+                    state.refused = answer;
                 }
             }
         }
@@ -1694,13 +1730,15 @@ fn push_calls(state: &mut State, syscalls: &SyscallTable) {
             break;
         };
         if port >= 0 {
-            wire::push_staged(
+            if let Err(wire::Refused(answer)) = wire::push_staged(
                 syscalls,
                 port,
                 &wire.calls,
                 &mut wire.staged,
                 &mut wire.written,
-            );
+            ) {
+                state.refused = answer;
+            }
         } else {
             wire.staged = 0;
             wire.written = 0;
@@ -1777,23 +1815,11 @@ fn pull_replies(state: &mut State, syscalls: &SyscallTable) {
     }
     if stale {
         state.snapshot_ready = false;
+        state.snapshot_current = false;
+        state.snapshot_asked_current = false;
     }
 }
 
-/// Ask the clock adapter for the fact the task about to run will read.
-///
-/// A snapshot binding is never called by the program: the value is supplied
-/// at the task boundary, which is what lets a clock be a capability and still
-/// answer synchronously. The shell asks for it here, on the port a call would
-/// use, under a request identifier of its own. Answers whether it is ready.
-///
-/// A task does not wait for a fresh reading once any reading exists: the
-/// request was staged behind whatever the program asked for, and stopping
-/// the task until it is answered stops the very work the answer is waiting
-/// on. The cost is that a reading is up to one round trip old, so a program
-/// timing a single short wait sees less than it waited. Only the FIRST
-/// reading is worth blocking for, because until one arrives there is no hour
-/// to run on at all.
 /// Draw the entropy seed, a word at a time, before the first task. Answers
 /// whether drawing is over: a whole seed, or none — no entropy grant, no
 /// wire, or an answer that is not a number, in which case nothing installs
@@ -1877,6 +1903,19 @@ fn draw_seed(state: &mut State, syscalls: &SyscallTable) -> bool {
     false
 }
 
+/// Ask the clock adapter for the fact the task about to run will read.
+///
+/// A snapshot binding is never called by the program: the value is supplied
+/// at the task boundary, which is what lets a clock be a capability and still
+/// answer synchronously. The shell asks for it here, on the port a call would
+/// use, under a request identifier of its own. Answers whether it is ready.
+///
+/// The reading a task resumes on is one asked for after the answer it
+/// resumes at, so a program that waited reads a clock that moved by at
+/// least as long as it waited. Nothing is asked for while a task waits: a
+/// reading kept on its way through the wait would be a request answered
+/// and asked again for as long as the wait lasts. A clock that refuses the
+/// request has no newer reading to give, and the task runs on the last.
 fn take_snapshot(state: &mut State, syscalls: &SyscallTable) -> bool {
     let held =
         (0..state.grant_count).find(|&grant| state.grants.get(grant).copied() == Some(GRANT_CLOCK));
@@ -1889,21 +1928,19 @@ fn take_snapshot(state: &mut State, syscalls: &SyscallTable) -> bool {
         state.snapshot_ready = true;
         return true;
     }
-    // Take whatever has come back and make sure another request is on its
-    // way, then give the wire one turn in case the answer is a step away —
-    // which it is for the very first reading, the one this blocks for.
     collect_snapshot(state, grant);
-    if !state.snapshot_asked && !stage_snapshot(state, grant) {
-        state.snapshot_ready = true;
-        return true;
-    }
-    push_calls(state, syscalls);
-    pull_replies(state, syscalls);
-    collect_snapshot(state, grant);
-    if !state.snapshot_seen {
-        // Nothing has ever been read, so there is no hour to run on: this is
-        // the one case worth blocking for.
-        return false;
+    if !state.snapshot_current {
+        if !state.snapshot_asked && !stage_snapshot(state, grant) {
+            state.snapshot_ready = true;
+            return true;
+        }
+        // The answer may be a step away, or already waiting.
+        push_calls(state, syscalls);
+        pull_replies(state, syscalls);
+        collect_snapshot(state, grant);
+        if !state.snapshot_current {
+            return false;
+        }
     }
     // Latch. From here until the next boundary the task reads this and only
     // this, however many readings arrive behind it.
@@ -1912,27 +1949,13 @@ fn take_snapshot(state: &mut State, syscalls: &SyscallTable) -> bool {
     true
 }
 
-/// Keep one clock reading on its way at all times.
-///
-/// Called every step while a clock is granted, so the newest reading is
-/// never older than a round trip. It does NOT latch: what the running task
-/// sees is decided at a boundary, by [`take_snapshot`], and a reading that
-/// lands mid-task waits there for the next one.
-fn poll_snapshot(state: &mut State, syscalls: &SyscallTable) {
-    let held =
-        (0..state.grant_count).find(|&grant| state.grants.get(grant).copied() == Some(GRANT_CLOCK));
-    let Some(grant) = held else {
-        return;
-    };
-    let (call_port, reply_port) = ports_of(state, GRANT_CLOCK);
-    if call_port < 0 || reply_port < 0 {
-        return;
-    }
-    collect_snapshot(state, grant);
-    if !state.snapshot_asked {
-        let _ = stage_snapshot(state, grant);
-        push_calls(state, syscalls);
-    }
+/// Whether the clock's wire holds an answer the program has not taken: the
+/// reading asked for behind it cannot be read until it has been.
+fn clock_answer_waiting(state: &State) -> bool {
+    (0..state.grant_count)
+        .find(|&grant| state.grants.get(grant).copied() == Some(GRANT_CLOCK))
+        .and_then(|grant| state.wires.get(grant))
+        .is_some_and(|wire| wire.ready)
 }
 
 /// Stage the shell's own clock request. Answers whether it went on the wire.
@@ -1961,6 +1984,7 @@ fn stage_snapshot(state: &mut State, grant: usize) -> bool {
     }
     wire.staged = at + CALL_FRAME;
     state.snapshot_asked = true;
+    state.snapshot_asked_current = true;
     true
 }
 
@@ -1980,10 +2004,10 @@ fn collect_snapshot(state: &mut State, grant: usize) {
     if let Some(record) = CompletionRecord::decode(&reply) {
         if let Answer::Number(value) = record.answer {
             state.snapshot_value = value;
-            state.snapshot_seen = true;
         }
     }
     state.snapshot_asked = false;
+    state.snapshot_current = state.snapshot_asked_current;
 }
 
 // ------------------------------------------------------------ the REPL
@@ -2126,7 +2150,7 @@ fn repl_idle(state: &mut State, syscalls: &SyscallTable) {
             state.task_starting = true;
             state.task_running = true;
             state.body_done = false;
-            state.call_waited = 0;
+            state.call_waiting = false;
             state.result_value = Value::UNDEFINED;
         }
         Err(report) => {
@@ -2143,6 +2167,41 @@ fn repl_idle(state: &mut State, syscalls: &SyscallTable) {
 }
 
 // ------------------------------------------------------------ the step
+
+/// Answer `Continue`, asking for the next pass when the step handed on to
+/// work nothing will arrive to wake (`ready`) or left output behind the
+/// flush it began with. Output that flush could not place waits for the
+/// port to drain instead, which wakes the shell by itself.
+fn settle(state: &State, syscalls: &SyscallTable, drained: bool, ready: bool) -> StepReturn {
+    if state.refused != 0 {
+        return StepReturn::error(state.refused);
+    }
+    if ready || (drained && state.out.staged != 0) {
+        // SAFETY: the table is the one the loader handed this module.
+        unsafe { dev_wake_self(syscalls) };
+    }
+    StepReturn::Continue
+}
+
+/// Arm the window that times out the task's calls, while it waits on them
+/// with nothing else to do. Their answers arrive on the reply ports and wake
+/// the shell by themselves.
+fn arm_call_wait(state: &State, syscalls: &SyscallTable) {
+    if !state.call_waiting {
+        return;
+    }
+    // SAFETY: each call goes through the loader's table; the clock takes no
+    // argument.
+    unsafe {
+        let now = dev_millis(syscalls) as u32;
+        let left = CALL_WAIT_MS.saturating_sub(now.wrapping_sub(state.call_wait_from_ms));
+        if left == 0 {
+            dev_wake_self(syscalls);
+        } else {
+            dev_wake_in(syscalls, left.saturating_mul(1000));
+        }
+    }
+}
 
 entry! {
     State;
@@ -2185,12 +2244,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
 
     if state.phase == PHASE_DONE {
         return StepReturn::Done;
     }
-    let drained = flush_out(&mut state.out, state.stdout_out, syscalls);
+    let drained = match flush_out(&mut state.out, state.stdout_out, syscalls) {
+        Ok(drained) => drained,
+        Err(refused) => return refused.into(),
+    };
 
     if state.phase == PHASE_ARGS {
         state.steps = STEPS_DEFAULT;
@@ -2199,10 +2261,20 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         } else {
             0
         };
+        // The record wakes the shell when it comes; the window ends the
+        // wait for one that never will.
         if count == 0 {
-            state.waited += 1;
-            if state.waited < ARGV_WAIT {
-                return StepReturn::Continue;
+            // SAFETY: one call through the loader's table, no arguments.
+            let now = unsafe { dev_millis(syscalls) } as u32;
+            if !state.argv_started {
+                state.argv_started = true;
+                state.argv_from_ms = now;
+            }
+            let waited = now.wrapping_sub(state.argv_from_ms);
+            if waited < ARGV_WAIT_MS {
+                // SAFETY: as above.
+                unsafe { dev_wake_in(syscalls, (ARGV_WAIT_MS - waited).saturating_mul(1000)) };
+                return settle(state, syscalls, drained, false);
             }
         }
         state.arec_length = count;
@@ -2211,12 +2283,12 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             Parsed::Help => {
                 emit(&mut state.out, HELP);
                 state.phase = PHASE_FINISH;
-                return StepReturn::Continue;
+                return settle(state, syscalls, drained, true);
             }
             Parsed::Refused => {
                 state.failed = true;
                 state.phase = PHASE_FINISH;
-                return StepReturn::Continue;
+                return settle(state, syscalls, drained, true);
             }
         }
         if state.grant_count > 0 {
@@ -2238,20 +2310,23 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             state.prompt_due = true;
         }
         state.phase = PHASE_RUN;
-        return StepReturn::Continue;
+        return settle(state, syscalls, drained, true);
     }
 
     if state.phase == PHASE_RUN {
         // Output that has not left yet is backpressure on the task: nothing
         // more is produced until the port has taken it.
         if !drained && out_room(&state.out) < OUT_CAPACITY / 4 {
-            return StepReturn::Continue;
+            return settle(state, syscalls, drained, false);
         }
         // The standard surface goes into the realm before anything a person
         // typed, as a program like any other: compiled by the same front end,
         // verified, and run under the same bounds.
+        // A draw that is out waits for its answer; one that has just been
+        // taken asks for the next pass to send the next.
         if !state.seed_done && !draw_seed(state, syscalls) {
-            return StepReturn::Continue;
+            let ready = !state.seed_asked;
+            return settle(state, syscalls, drained, ready);
         }
         if !state.facade_done && !state.bare && !state.task_running {
             // The surface arrives from the module that holds it, whole, ended
@@ -2259,7 +2334,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // which is what asking for none looks like.
             if state.surface_in < 0 {
                 state.facade_done = true;
-                return StepReturn::Continue;
+                return settle(state, syscalls, drained, true);
             }
             if !state.surface_ready {
                 let staged = wire::stage_stream(
@@ -2270,19 +2345,19 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     &mut state.surface_overflowed,
                 );
                 if staged != wire::Staged::Complete {
-                    return StepReturn::Continue;
+                    return settle(state, syscalls, drained, false);
                 }
                 state.surface_ready = true;
                 if state.surface_overflowed {
                     emit(&mut state.out, b"phasor: surface too large\n");
                     state.failed = true;
                     state.phase = PHASE_FINISH;
-                    return StepReturn::Continue;
+                    return settle(state, syscalls, drained, true);
                 }
             }
             state.facade_done = true;
             if state.surface_length == 0 {
-                return StepReturn::Continue;
+                return settle(state, syscalls, drained, true);
             }
             // SAFETY: the surface is staged and never written while the front
             // end runs, and the front end's storage is every other field.
@@ -2300,44 +2375,71 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     state.phase = PHASE_FINISH;
                 }
             }
-            return StepReturn::Continue;
+            return settle(state, syscalls, drained, true);
         }
         push_calls(state, syscalls);
         pull_replies(state, syscalls);
-        // Sample the clock continuously, not only at a boundary. The reading
-        // a task latches is the freshest one that has come back, so how OLD
-        // that is decides what a program measuring a wait can see. Asking
-        // only at boundaries means the newest reading was taken before the
-        // wait began, and a program that slept fifty milliseconds reports
-        // one. Keeping exactly one request in flight costs a frame per round
-        // trip and bounds the error at a round trip instead of a wait.
-        poll_snapshot(state, syscalls);
         if state.task_running {
             // The task about to run reads facts rather than calling for them:
             // the snapshot is taken here, at the boundary, before any of the
             // program runs.
             if !state.snapshot_ready && !take_snapshot(state, syscalls) {
-                return StepReturn::Continue;
-            }
-            if advance(state) != Advance::Running {
-                state.snapshot_ready = false;
-                if state.running_facade {
-                    // The surface is in place; what a person asked for runs
-                    // next, in the same realm.
-                    state.running_facade = false;
-                    if state.mode == MODE_REPL {
-                        state.prompt_due = true;
-                    }
-                } else if state.mode == MODE_REPL {
-                    state.prompt_due = true;
-                } else {
-                    state.phase = PHASE_FINISH;
+                // The reading asked for may wait on the clock's wire behind
+                // an answer the program has not taken. Settling the answers
+                // that have come runs no program code, and frees the wire
+                // for the reading behind them.
+                if !(clock_answer_waiting(state) && state.realm_made && !state.task_starting) {
+                    return settle(state, syscalls, drained, false);
                 }
+                state.apply_only = true;
             }
-            return StepReturn::Continue;
+            let outcome = advance(state);
+            let applied_only = core::mem::replace(&mut state.apply_only, false);
+            if outcome == Advance::Running {
+                // The answers are settled and the wire is free: the reading
+                // behind them is read on the next pass.
+                if applied_only {
+                    return settle(state, syscalls, drained, true);
+                }
+                // Work left for the next pass asks for it; a task waiting
+                // only on its calls is woken by their answers, or by the
+                // window that times them out.
+                if !state.busy {
+                    arm_call_wait(state, syscalls);
+                }
+                let ready = state.busy;
+                return settle(state, syscalls, drained, ready);
+            }
+            state.snapshot_ready = false;
+            state.snapshot_current = false;
+            state.snapshot_asked_current = false;
+            if state.running_facade {
+                // The surface is in place; what a person asked for runs
+                // next, in the same realm.
+                state.running_facade = false;
+                if state.mode == MODE_REPL {
+                    state.prompt_due = true;
+                }
+            } else if state.mode == MODE_REPL {
+                state.prompt_due = true;
+            } else {
+                state.phase = PHASE_FINISH;
+            }
+            return settle(state, syscalls, drained, true);
         }
         match state.mode {
-            MODE_REPL => repl_idle(state, syscalls),
+            MODE_REPL => {
+                repl_idle(state, syscalls);
+                // A line that started a task, ended the session or left
+                // more typed bytes behind is work for the next pass; a
+                // prompt still owed is too. Otherwise the REPL waits for
+                // input.
+                let ready = state.task_running
+                    || state.phase != PHASE_RUN
+                    || state.prompt_due
+                    || state.input_at < state.input_length;
+                return settle(state, syscalls, drained, ready);
+            }
             _ => {
                 if !state.source_complete {
                     let staged = wire::stage_stream(
@@ -2348,14 +2450,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         &mut state.source_overflow,
                     );
                     if staged != wire::Staged::Complete {
-                        return StepReturn::Continue;
+                        return settle(state, syscalls, drained, false);
                     }
                     state.source_complete = true;
                     if state.source_overflow {
                         emit(&mut state.out, b"phasor: source-too-large\n");
                         state.failed = true;
                         state.phase = PHASE_FINISH;
-                        return StepReturn::Continue;
+                        return settle(state, syscalls, drained, true);
                     }
                 }
                 if !start_input(state) {
@@ -2363,15 +2465,21 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
             }
         }
-        return StepReturn::Continue;
+        return settle(state, syscalls, drained, true);
     }
 
-    // PHASE_FINISH: everything written leaves, then the status.
+    // PHASE_FINISH: everything written leaves, then the status. Both wait on
+    // their ports, whose refused writes or full polls wake the shell.
+    if state.refused != 0 {
+        return StepReturn::error(state.refused);
+    }
     if !drained {
         return StepReturn::Continue;
     }
-    if !wire::push_exit(syscalls, state.exit_out, state.failed) {
-        return StepReturn::Continue;
+    match wire::push_exit(syscalls, state.exit_out, state.failed) {
+        Ok(true) => {}
+        Ok(false) => return StepReturn::Continue,
+        Err(refused) => return refused.into(),
     }
     state.phase = PHASE_DONE;
     StepReturn::Done

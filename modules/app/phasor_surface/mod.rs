@@ -70,22 +70,25 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
     if state.phase == 1 {
         return StepReturn::Done;
     }
 
     // The whole source, then the hang-up that says it was the whole of it.
-    if wire::push_progress(
+    match wire::push_progress(
         syscalls,
         state.source_out,
         facade::SOURCE,
         &mut state.written,
     ) {
-        state.phase = 1;
-        return StepReturn::Done;
+        Ok(true) => {
+            state.phase = 1;
+            StepReturn::Done
+        }
+        Ok(false) => StepReturn::Continue,
+        Err(refused) => refused.into(),
     }
-    StepReturn::Continue
 }
 
 fluxor_rt::wasm_entry!();

@@ -46,22 +46,68 @@ fn read(sys: &SyscallTable, port: i32, into: &mut [u8]) -> usize {
     usize::try_from(read).unwrap_or(0).min(into.len())
 }
 
-/// Write up to `from.len()` bytes to a port, answering how many it took.
-fn write(sys: &SyscallTable, port: i32, from: &[u8]) -> usize {
+/// A write its port refused for good: larger than the port's ring, length
+/// prefix included, so no drain will ever make room for it. It carries the
+/// port's answer, and the module that meets it faults with that answer
+/// rather than wait.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Refused(pub i32);
+
+impl From<Refused> for fluxor_rt::StepReturn {
+    fn from(refused: Refused) -> Self {
+        Self::error(refused.0)
+    }
+}
+
+/// Write `from` to a port as one record, answering how many bytes it took:
+/// all of them, or none while the port is full.
+fn write(sys: &SyscallTable, port: i32, from: &[u8]) -> Result<usize, Refused> {
     // SAFETY: `from` is a live slice of exactly the length passed, and the
     // port handle belongs to this module.
     let written = unsafe { (sys.channel_write)(port, from.as_ptr(), from.len()) };
-    if written <= 0 {
-        return 0;
+    if written == crate::abi::kernel_abi::answer::INVALID {
+        return Err(Refused(written));
     }
-    usize::try_from(written).unwrap_or(0).min(from.len())
+    if written <= 0 {
+        return Ok(0);
+    }
+    Ok(usize::try_from(written).unwrap_or(0).min(from.len()))
+}
+
+/// Write `from` as a stream, answering how many bytes the port took: as many
+/// as its ring has room for, a record at a time, so none of it waits on a
+/// ring smaller than the whole. Asking for the room is what arms the wake
+/// for more once the ring has filled. A mailbox, which has no ring to
+/// measure, is offered all of it, and a refusal is what wakes the writer
+/// once it drains.
+fn write_stream(sys: &SyscallTable, port: i32, from: &[u8]) -> Result<usize, Refused> {
+    let mut sent = 0usize;
+    while sent < from.len() {
+        let rest = from.get(sent..).unwrap_or(&[]);
+        // SAFETY: the table is the one the loader handed this module, and
+        // the port handle belongs to it.
+        let room = unsafe { fluxor_rt::dev_channel_writable(sys, port) };
+        let take = match usize::try_from(room) {
+            Ok(room) if room > 0 => rest.len().min(room),
+            _ if sent > 0 => break,
+            _ => rest.len(),
+        };
+        let took = write(sys, port, rest.get(..take).unwrap_or(rest))?;
+        if took == 0 {
+            break;
+        }
+        sent += took;
+    }
+    Ok(sent)
 }
 
 /// Stage an input stream until the writer hangs up.
 ///
 /// `filled` is how much of `buffer` holds the stream so far. A stream larger
 /// than the buffer sets `overflowed` and is drained, never truncated: the
-/// caller refuses it whole. The answer is `Complete` once, on the hang-up.
+/// caller refuses it whole. Each call takes all that is waiting, so the
+/// answer is `Complete` on the step that sees the hang-up behind the last
+/// bytes.
 pub fn stage_stream(
     sys: &SyscallTable,
     port: i32,
@@ -69,26 +115,35 @@ pub fn stage_stream(
     filled: &mut usize,
     overflowed: &mut bool,
 ) -> Staged {
-    let events = ready(sys, port, crate::POLL_IN | crate::POLL_HUP);
-    if events == 0 {
-        return Staged::Idle;
-    }
-    if events & crate::POLL_IN != 0 {
+    let mut events = ready(sys, port, crate::POLL_IN | crate::POLL_HUP);
+    let mut moved = false;
+    // Everything waiting is taken now: the write that woke this step is the
+    // only wake it gets, so bytes left behind, or a hang-up behind them,
+    // would never be seen.
+    while events & crate::POLL_IN != 0 {
         let offset = (*filled).min(buffer.len());
-        let Some(room) = buffer.get_mut(offset..) else {
-            return Staged::Idle;
+        let taken = match buffer.get_mut(offset..) {
+            Some(room) if !room.is_empty() => {
+                let taken = read(sys, port, room);
+                *filled = offset + taken;
+                taken
+            }
+            _ => {
+                *overflowed = true;
+                let mut discard = [0u8; 64];
+                read(sys, port, &mut discard)
+            }
         };
-        if room.is_empty() {
-            *overflowed = true;
-            let mut discard = [0u8; 64];
-            let _ = read(sys, port, &mut discard);
-            return Staged::Partial;
+        if taken == 0 {
+            break;
         }
-        *filled = offset + read(sys, port, room);
-        return Staged::Partial;
+        moved = true;
+        events = ready(sys, port, crate::POLL_IN | crate::POLL_HUP);
     }
-    if events & crate::POLL_HUP != 0 {
+    if events & crate::POLL_HUP != 0 && events & crate::POLL_IN == 0 {
         Staged::Complete
+    } else if moved {
+        Staged::Partial
     } else {
         Staged::Idle
     }
@@ -102,6 +157,22 @@ pub fn read_available(sys: &SyscallTable, port: i32, into: &mut [u8]) -> usize {
         return 0;
     }
     read(sys, port, into)
+}
+
+/// Read into `into` until it is full or the port has nothing more waiting,
+/// answering how many bytes arrived. Bytes a writer sent in pieces arrive as
+/// several records, and the write that woke this step is the only wake it
+/// gets: what is waiting is taken now, not left for a step that never comes.
+fn read_waiting(sys: &SyscallTable, port: i32, into: &mut [u8]) -> usize {
+    let mut got = 0usize;
+    while got < into.len() && ready(sys, port, crate::POLL_IN) != 0 {
+        let taken = read(sys, port, into.get_mut(got..).unwrap_or(&mut []));
+        if taken == 0 {
+            break;
+        }
+        got += taken;
+    }
+    got
 }
 
 /// Read one fixed-width frame in pieces. `filled` is how much of `frame` has
@@ -120,7 +191,7 @@ pub fn take_frame(sys: &SyscallTable, port: i32, frame: &mut [u8], filled: &mut 
     if room.is_empty() {
         return true;
     }
-    *filled = offset + read(sys, port, room);
+    *filled = offset + read_waiting(sys, port, room);
     *filled == frame.len()
 }
 
@@ -143,63 +214,120 @@ pub fn take_payload(
     let Some(rest) = into.get_mut(*filled..wanted) else {
         return true;
     };
-    let read = read_available(sys, port, rest);
+    let read = if port < 0 {
+        0
+    } else {
+        read_waiting(sys, port, rest)
+    };
     *filled += read;
     *filled >= wanted
 }
 
-/// Push `bytes[written..staged]` out, and forget them once they are all gone:
-/// both counts return to zero when the port has taken everything.
+/// Push `bytes[written..staged]` out as a stream, and forget them once they
+/// are all gone: both counts return to zero when the port has taken
+/// everything. The bytes leave in pieces as the port's ring has room, so the
+/// reader must take frames in whatever pieces they arrive (`take_frame`).
+/// `Err` when the port can never take them.
 pub fn push_staged(
     sys: &SyscallTable,
     port: i32,
     bytes: &[u8],
     staged: &mut usize,
     written: &mut usize,
-) {
+) -> Result<(), Refused> {
     if port < 0 || *written >= *staged {
-        return;
+        return Ok(());
     }
     if ready(sys, port, crate::POLL_OUT) == 0 {
-        return;
+        return Ok(());
     }
     let end = (*staged).min(bytes.len());
     let offset = (*written).min(end);
-    *written = offset + write(sys, port, bytes.get(offset..end).unwrap_or(&[]));
+    let rest = bytes.get(offset..end).unwrap_or(&[]);
+    let took = write_stream(sys, port, rest)?;
+    *written = offset + took;
     if *written >= *staged {
         *written = 0;
         *staged = 0;
     }
+    Ok(())
 }
 
-/// Push `bytes[written..]` out, advancing `written` by what the port took.
-/// The answer is `true` once everything has left; nothing is reset.
-pub fn push_progress(sys: &SyscallTable, port: i32, bytes: &[u8], written: &mut usize) -> bool {
+/// Push records staged back to back in `bytes`, one write each, for a
+/// reader that takes each write as a record. `ends[..*count]` is where each
+/// record ends and `*sent` how many have left; records leave in order while
+/// the port takes them, and once every one has, `count`, `sent` and `staged`
+/// all return to zero. `Err` when the port can never take the next.
+pub fn push_staged_records(
+    sys: &SyscallTable,
+    port: i32,
+    bytes: &[u8],
+    ends: &[usize],
+    count: &mut usize,
+    sent: &mut usize,
+    staged: &mut usize,
+) -> Result<(), Refused> {
+    if port < 0 {
+        return Ok(());
+    }
+    while *sent < *count {
+        let start = match sent.checked_sub(1) {
+            Some(previous) => ends.get(previous).copied().unwrap_or(0),
+            None => 0,
+        };
+        let end = ends.get(*sent).copied().unwrap_or(start).min(bytes.len());
+        let record = bytes.get(start.min(end)..end).unwrap_or(&[]);
+        if record.is_empty() {
+            *sent += 1;
+            continue;
+        }
+        if ready(sys, port, crate::POLL_OUT) == 0 || write(sys, port, record)? == 0 {
+            return Ok(());
+        }
+        *sent += 1;
+    }
+    *count = 0;
+    *sent = 0;
+    *staged = 0;
+    Ok(())
+}
+
+/// Push `bytes[written..]` out as a stream, advancing `written` by what the
+/// port took: as much as its ring has room for, so a stream larger than the
+/// ring leaves in pieces. The answer is `true` once everything has left;
+/// nothing is reset. `Err` when the port can never take them.
+pub fn push_progress(
+    sys: &SyscallTable,
+    port: i32,
+    bytes: &[u8],
+    written: &mut usize,
+) -> Result<bool, Refused> {
     if *written >= bytes.len() {
-        return true;
+        return Ok(true);
     }
     if port < 0 {
-        return false;
+        return Ok(false);
     }
     if ready(sys, port, crate::POLL_OUT) == 0 {
-        return false;
+        return Ok(false);
     }
     let offset = (*written).min(bytes.len());
-    *written = offset + write(sys, port, bytes.get(offset..).unwrap_or(&[]));
-    *written >= bytes.len()
+    *written = offset + write_stream(sys, port, bytes.get(offset..).unwrap_or(&[]))?;
+    Ok(*written >= bytes.len())
 }
 
 /// Write a whole slice in one call, or report that the port did not take it
-/// all. A record that must not be split goes through here.
-pub fn push_whole(sys: &SyscallTable, port: i32, bytes: &[u8]) -> bool {
-    write(sys, port, bytes) == bytes.len()
+/// yet. A record that must not be split goes through here. `Err` when the
+/// port can never take it.
+pub fn push_whole(sys: &SyscallTable, port: i32, bytes: &[u8]) -> Result<bool, Refused> {
+    Ok(write(sys, port, bytes)? == bytes.len())
 }
 
 /// The exit code every fmod ends with: one little-endian `i32`, zero for
 /// success. A port that is not wired counts as written.
-pub fn push_exit(sys: &SyscallTable, port: i32, failed: bool) -> bool {
+pub fn push_exit(sys: &SyscallTable, port: i32, failed: bool) -> Result<bool, Refused> {
     if port < 0 {
-        return true;
+        return Ok(true);
     }
     push_whole(sys, port, &i32::from(failed).to_le_bytes())
 }

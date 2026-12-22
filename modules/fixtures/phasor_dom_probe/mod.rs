@@ -1614,7 +1614,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
     match state.phase {
         0 => {
             state.document.syscalls = state.syscalls;
@@ -1623,21 +1623,27 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 line!(transcript, b"compile failed");
                 state.flow.failed = true;
                 state.phase = 2;
+                // SAFETY: the table is the one the loader handed this module.
+                unsafe { dev_wake_self(syscalls) };
                 return StepReturn::Continue;
             }
             state.phase = 1;
+            // SAFETY: as above.
+            unsafe { dev_wake_self(syscalls) };
             StepReturn::Continue
         }
         1 => {
             // What is said so far leaves as it is said, so a run that stalls
             // shows where.
             let length = state.transcript_length;
-            let _ = wire::push_progress(
+            if let Err(refused) = wire::push_progress(
                 syscalls,
                 state.report_out,
                 state.transcript.get(..length).unwrap_or(&[]),
                 &mut state.written,
-            );
+            ) {
+                return refused.into();
+            }
             if !advance(state) {
                 state.flow.failed = true;
             }
@@ -1645,20 +1651,27 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 finish(state);
                 state.phase = 2;
             }
+            // The run has no input to wake it: each slice asks for the next.
+            // SAFETY: the table is the one the loader handed this module.
+            unsafe { dev_wake_self(syscalls) };
             StepReturn::Continue
         }
         2 => {
             let length = state.transcript_length;
-            if !wire::push_progress(
+            match wire::push_progress(
                 syscalls,
                 state.report_out,
                 state.transcript.get(..length).unwrap_or(&[]),
                 &mut state.written,
             ) {
-                return StepReturn::Continue;
+                Ok(true) => {}
+                Ok(false) => return StepReturn::Continue,
+                Err(refused) => return refused.into(),
             }
-            if !wire::push_exit(syscalls, state.exit_out, state.flow.failed) {
-                return StepReturn::Continue;
+            match wire::push_exit(syscalls, state.exit_out, state.flow.failed) {
+                Ok(true) => {}
+                Ok(false) => return StepReturn::Continue,
+                Err(refused) => return refused.into(),
             }
             state.phase = 3;
             if state.flow.failed {

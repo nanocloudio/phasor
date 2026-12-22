@@ -295,7 +295,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
 
     if state.phase == 3 {
         return StepReturn::Done;
@@ -316,23 +316,26 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         state.failed = !link(state);
         state.phase = 1;
-        return StepReturn::Continue;
     }
 
+    // Each phase hands on to the next in the same step; one that waits does
+    // so on its port, whose refused write or full poll wakes this module.
     if state.phase == 1 {
-        if state.failed {
-            state.phase = 2;
-            return StepReturn::Continue;
+        if !state.failed {
+            let closure = state.closure.get(..state.closure_length).unwrap_or(&[]);
+            match wire::push_progress(syscalls, state.closure_out, closure, &mut state.written) {
+                Ok(true) => {}
+                Ok(false) => return StepReturn::Continue,
+                Err(refused) => return refused.into(),
+            }
         }
-        let closure = state.closure.get(..state.closure_length).unwrap_or(&[]);
-        if wire::push_progress(syscalls, state.closure_out, closure, &mut state.written) {
-            state.phase = 2;
-        }
-        return StepReturn::Continue;
+        state.phase = 2;
     }
 
-    if !wire::push_exit(syscalls, state.exit_out, state.failed) {
-        return StepReturn::Continue;
+    match wire::push_exit(syscalls, state.exit_out, state.failed) {
+        Ok(true) => {}
+        Ok(false) => return StepReturn::Continue,
+        Err(refused) => return refused.into(),
     }
     state.phase = 3;
     // A stream that does not compile is an outcome, not a fault: the exit status

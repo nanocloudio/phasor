@@ -88,7 +88,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
     // Every byte value is scanned once after the cases, so no input can
     // make the scanner misbehave.
     if state.progress.case >= CASE_COUNT && state.byte <= u16::from(u8::MAX) {
@@ -96,6 +96,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let input = [u8::try_from(state.byte).unwrap_or(u8::MAX)];
         let _ = evaluate(&input, 2, &mut output);
         state.byte = state.byte.saturating_add(1);
+        // SAFETY: the table is the one the loader handed this module.
+        unsafe { dev_wake_self(syscalls) };
         return StepReturn::Continue;
     }
     probe::step(

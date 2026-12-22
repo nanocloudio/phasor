@@ -3,7 +3,7 @@ hardware_targets = ["bcm2712", "wasm", "rp2350", "linux"]
 
 # An adapter's snapshot values, for tests of the isolate's `snapshot_in`:
 # `binding::SnapshotFrame` frames for one member (`name`, `<interface>#<member>`),
-# one per value in `values`, `every` steps apart, each with the record
+# one per value in `values`, `every_ms` milliseconds apart, each with the record
 # `<record><value>`. What a document engine's model host sends whenever its
 # state changes.
 [[ports]]

@@ -175,6 +175,10 @@ macro_rules! entry {
 /// flag is a `bool` field named `announced` on the module's state, which
 /// `module_new` zeroes with the rest of the block.
 ///
+/// A `Ready` step arms no wake of its own, and input that arrived before it
+/// woke the step that announced, so the module asks for the next pass: its
+/// work starts there.
+///
 /// This belongs at the top of `module_step`, after the null and port checks
 /// and before any work.
 #[allow(
@@ -182,9 +186,12 @@ macro_rules! entry {
     reason = "announce_ready! is defined for the fmods that mount entry.rs; a crate that mounts entry.rs without expanding announce_ready! would otherwise warn"
 )]
 macro_rules! announce_ready {
-    ($state:expr) => {
+    ($state:expr, $syscalls:expr) => {
         if !$state.announced {
             $state.announced = true;
+            // SAFETY: the table is the one the loader handed this module,
+            // live for the module's lifetime.
+            unsafe { fluxor_rt::dev_wake_self($syscalls) };
             return fluxor_rt::StepReturn::Ready;
         }
     };

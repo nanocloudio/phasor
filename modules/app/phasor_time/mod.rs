@@ -79,7 +79,8 @@ const WAIT_CEILING: u64 = 60_000;
 struct Sleeper {
     request: u64,
     trace: u64,
-    /// The reading of the monotonic clock this call is answered at.
+    /// The reading of the clock waits are measured on, in microseconds,
+    /// this call is answered at.
     due: u64,
     live: bool,
 }
@@ -146,15 +147,18 @@ unsafe fn apply_params(state: &mut State, params: *const u8, params_len: usize) 
     }
 }
 
-/// The clock waits are measured on, in milliseconds: the fed time under
-/// `source: frame`, the monotonic clock otherwise.
+/// The clock waits are measured on, in microseconds: the fed time under
+/// `source: frame`, the monotonic clock otherwise. Microseconds rather than
+/// milliseconds, so a wait is never answered up to a millisecond early: a
+/// deadline in whole milliseconds counts from the start of the millisecond
+/// the call arrived in.
 fn wait_clock(state: &State, syscalls: &SyscallTable) -> u64 {
     if state.source == SOURCE_FRAME {
-        return state.fed_us / 1000;
+        return state.fed_us;
     }
     // SAFETY: one call through the loader's table, live for the module's
     // lifetime, with no arguments.
-    unsafe { dev_millis(syscalls) }
+    unsafe { dev_micros(syscalls) }
 }
 
 /// Take every time `time_in` has carried since the last step; the last one
@@ -192,7 +196,7 @@ fn hold(state: &mut State, record: &CallRecord, delay: u64, syscalls: &SyscallTa
     state.sleepers[slot] = Sleeper {
         request: record.request,
         trace: record.trace,
-        due: now.saturating_add(delay.min(WAIT_CEILING)),
+        due: now.saturating_add(delay.min(WAIT_CEILING).saturating_mul(1000)),
         live: true,
     };
     true
@@ -258,6 +262,44 @@ fn answer(state: &State, record: &CallRecord, syscalls: &SyscallTable) -> Comple
     }
 }
 
+/// Arm what steps this adapter when no input does: the next pass when a
+/// request waits on room this step freed or a held call is due, else a
+/// window at the earliest held call's deadline. Under `source: frame` a held
+/// call falls due only when a time arrives, and the arrival is what wakes
+/// the adapter, so no window is armed for it. A reply the port refused waits
+/// for the port to drain, which wakes the adapter by itself.
+fn arm_wake(state: &State, syscalls: &SyscallTable) {
+    let room = state.staged + COMPLETION_FRAME <= state.replies.len();
+    if !room {
+        return;
+    }
+    let now = wait_clock(state, syscalls);
+    let mut earliest: Option<u64> = None;
+    for sleeper in &state.sleepers {
+        if sleeper.live {
+            earliest = Some(earliest.map_or(sleeper.due, |due| due.min(sleeper.due)));
+        }
+    }
+    let due_now = earliest.is_some_and(|due| now >= due);
+    // SAFETY: each call goes through the loader's table, live for the
+    // module's lifetime.
+    unsafe {
+        if due_now || wire::has_input(syscalls, state.request_in) {
+            dev_wake_self(syscalls);
+            return;
+        }
+        if state.source == SOURCE_FRAME {
+            return;
+        }
+        if let Some(due) = earliest {
+            let us = due
+                .saturating_sub(now)
+                .min(WAIT_CEILING.saturating_mul(1000));
+            dev_wake_in(syscalls, u32::try_from(us).unwrap_or(u32::MAX));
+        }
+    }
+}
+
 entry! {
     State;
     primary { request_in, reply_out }
@@ -281,7 +323,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
     if state.phase == 1 {
         return StepReturn::Done;
     }
@@ -354,7 +396,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 disposition: Disposition::Fulfilled,
                 cause: Cause::None,
                 trace: sleeper.trace,
-                answer: Answer::Number(softfloat::from_u64(now)),
+                answer: Answer::Number(softfloat::from_u64(now / 1000)),
             }
             .encode();
             let at = state.staged;
@@ -368,13 +410,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         slot += 1;
     }
 
-    wire::push_staged(
+    if let Err(refused) = wire::push_staged(
         syscalls,
         state.reply_out,
         &state.replies,
         &mut state.staged,
         &mut state.written,
-    );
+    ) {
+        return refused.into();
+    }
 
     if !state.hung_up
         && wire::hung_up(syscalls, state.request_in)
@@ -386,6 +430,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         state.phase = 1;
         return StepReturn::Done;
     }
+    arm_wake(state, syscalls);
     StepReturn::Continue
 }
 

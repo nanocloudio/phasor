@@ -317,6 +317,28 @@ fn command(state: &mut State, kind: u8, payload: &[u8]) -> bool {
     true
 }
 
+/// Push the staged commands out, one to a write: the stack takes each record
+/// it reads as one command. Both counts return to zero once every command
+/// has gone; a command the port did not take waits for it to drain.
+fn push_commands(state: &mut State, syscalls: &SyscallTable) -> Result<(), wire::Refused> {
+    while state.command_written < state.command_staged {
+        let at = state.command_written;
+        let length = match state.commands.get(at + 1..at + proto::FRAME_HDR) {
+            Some(&[low, high]) => usize::from(u16::from_le_bytes([low, high])),
+            _ => break,
+        };
+        let end = (at + proto::FRAME_HDR + length).min(state.command_staged);
+        let frame = state.commands.get(at..end).unwrap_or(&[]);
+        if !wire::push_whole(syscalls, state.net_out, frame)? {
+            return Ok(());
+        }
+        state.command_written = end;
+    }
+    state.command_staged = 0;
+    state.command_written = 0;
+    Ok(())
+}
+
 /// Stage one completion, with any bytes it answers with behind it.
 fn reply(state: &mut State, record: CompletionRecord, bytes: &[u8]) {
     let at = state.staged;
@@ -824,6 +846,33 @@ fn apply(state: &mut State, sys: &SyscallTable, kind: u8, payload: &[u8]) {
     }
 }
 
+/// Ask for the next pass when work this step left behind can now move and
+/// nothing else would wake the adapter for it: a call or a held `receive`
+/// waiting on reply room this step freed, or a whole stack frame held back
+/// for room its connection now has. Staged bytes a port refused wait for it
+/// to drain, and new input wakes the adapter, so neither needs arming.
+fn arm_wake(state: &State, syscalls: &SyscallTable) {
+    let reply_room = state.staged + COMPLETION_FRAME + PAYLOAD_BYTES <= state.replies.len();
+    let receive_ready = state.held.iter().any(|held| {
+        held.live
+            && held.method == METHOD_RECEIVE
+            && state.connections.get(held.slot).is_some_and(|connection| {
+                connection.live && (connection.filled != 0 || connection.closed)
+            })
+    });
+    let frame_ready = state.net_filled >= proto::FRAME_HDR && {
+        let length = usize::from(u16::from_le_bytes([state.net_frame[1], state.net_frame[2]]));
+        let total = proto::FRAME_HDR + length;
+        state.net_filled >= total && room_for(state, state.net_frame.get(..total).unwrap_or(&[]))
+    };
+    let waiting = frame_ready
+        || (reply_room && (receive_ready || wire::has_input(syscalls, state.request_in)));
+    if waiting {
+        // SAFETY: the table is the one the loader handed this module.
+        unsafe { dev_wake_self(syscalls) };
+    }
+}
+
 entry! {
     State;
     primary { request_in, reply_out }
@@ -847,7 +896,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
     if state.phase == 1 {
         return StepReturn::Done;
     }
@@ -949,21 +998,19 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     serve_receives(state);
 
     if state.net_out >= 0 {
-        wire::push_staged(
-            syscalls,
-            state.net_out,
-            &state.commands,
-            &mut state.command_staged,
-            &mut state.command_written,
-        );
+        if let Err(refused) = push_commands(state, syscalls) {
+            return refused.into();
+        }
     }
-    wire::push_staged(
+    if let Err(refused) = wire::push_staged(
         syscalls,
         state.reply_out,
         &state.replies,
         &mut state.staged,
         &mut state.written,
-    );
+    ) {
+        return refused.into();
+    }
 
     if wire::hung_up(syscalls, state.request_in)
         && state.staged == 0
@@ -972,6 +1019,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         state.phase = 1;
         return StepReturn::Done;
     }
+    arm_wake(state, syscalls);
     StepReturn::Continue
 }
 

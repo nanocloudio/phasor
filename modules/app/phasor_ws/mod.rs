@@ -67,9 +67,14 @@ const MESSAGE_BYTES: usize = 2048;
 const PATH_BYTES: usize = 128;
 /// Completions staged for the reply port.
 const STAGE_BYTES: usize = 2 * (COMPLETION_FRAME + PAYLOAD_BYTES);
-/// Opens staged for the provider.
-const OPEN_BYTES: usize = LINKS * (1 + PATH_BYTES);
-/// Frames staged for the provider.
+/// The largest open record: a link and the longest resource. It is what
+/// `open_out` declares as its `max_record`, and each open leaves as one
+/// record of its own.
+const OPEN_RECORD: usize = wire_ws::open::HEAD + PATH_BYTES;
+/// Opens staged for the provider: one per link.
+const OPEN_BYTES: usize = LINKS * OPEN_RECORD;
+/// Frames staged for the provider, each one envelope of its own.
+const FRAMES_STAGED: usize = 8;
 const FRAME_BYTES: usize = 2 * (wsf::FRAME_HDR + MESSAGE_BYTES);
 /// Calls held until the provider answers.
 const PENDING: usize = 8;
@@ -164,13 +169,21 @@ struct State {
     staged: usize,
     written: usize,
 
+    /// Opens staged back to back, `open_ends` where each ends: every one
+    /// leaves as its own record.
     opens: [u8; OPEN_BYTES],
     open_staged: usize,
-    open_written: usize,
+    open_ends: [usize; LINKS],
+    open_count: usize,
+    open_sent: usize,
 
+    /// Frames staged back to back, `frame_ends` where each ends: every one
+    /// leaves as its own envelope.
     frames: [u8; FRAME_BYTES],
     frame_staged: usize,
-    frame_written: usize,
+    frame_ends: [usize; FRAMES_STAGED],
+    frame_count: usize,
+    frame_sent: usize,
 
     event: [u8; wire_ws::event::LEN],
     event_filled: usize,
@@ -300,12 +313,20 @@ fn hold(state: &mut State, record: &CallRecord, slot: usize) -> bool {
 /// Stage an open for the provider, composed by the core that owns it.
 fn stage_open(state: &mut State, slot: usize, path: &[u8]) -> bool {
     let at = state.open_staged;
+    if state.open_count >= LINKS || path.len() > PATH_BYTES {
+        return false;
+    }
     let Some(room) = state.opens.get_mut(at..) else {
         return false;
     };
     let Some(total) = wire_ws::write_open(slot as u8, path, room) else {
         return false;
     };
+    let Some(end) = state.open_ends.get_mut(state.open_count) else {
+        return false;
+    };
+    *end = at + total;
+    state.open_count += 1;
     state.open_staged = at + total;
     true
 }
@@ -314,6 +335,9 @@ fn stage_open(state: &mut State, slot: usize, path: &[u8]) -> bool {
 fn stage_frame(state: &mut State, slot: usize, opcode: u8, payload: &[u8]) -> bool {
     let at = state.frame_staged;
     let total = wsf::FRAME_HDR + payload.len();
+    if state.frame_count >= FRAMES_STAGED {
+        return false;
+    }
     let Some(room) = state.frames.get_mut(at..at + total) else {
         return false;
     };
@@ -322,6 +346,11 @@ fn stage_frame(state: &mut State, slot: usize, opcode: u8, payload: &[u8]) -> bo
     if !copy_into(room.get_mut(wsf::FRAME_HDR..).unwrap_or(&mut []), payload) {
         return false;
     }
+    let Some(end) = state.frame_ends.get_mut(state.frame_count) else {
+        return false;
+    };
+    *end = at + total;
+    state.frame_count += 1;
     state.frame_staged = at + total;
     true
 }
@@ -630,7 +659,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     // SAFETY: stored by `module_new` and checked non-null above.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
     if state.phase == 1 {
         return StepReturn::Done;
     }
@@ -745,27 +774,37 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
     serve_receives(state);
 
-    wire::push_staged(
+    if let Err(refused) = wire::push_staged_records(
         syscalls,
         state.open_out,
         &state.opens,
+        &state.open_ends,
+        &mut state.open_count,
+        &mut state.open_sent,
         &mut state.open_staged,
-        &mut state.open_written,
-    );
-    wire::push_staged(
+    ) {
+        return refused.into();
+    }
+    if let Err(refused) = wire::push_staged_records(
         syscalls,
         state.frames_out,
         &state.frames,
+        &state.frame_ends,
+        &mut state.frame_count,
+        &mut state.frame_sent,
         &mut state.frame_staged,
-        &mut state.frame_written,
-    );
-    wire::push_staged(
+    ) {
+        return refused.into();
+    }
+    if let Err(refused) = wire::push_staged(
         syscalls,
         state.reply_out,
         &state.replies,
         &mut state.staged,
         &mut state.written,
-    );
+    ) {
+        return refused.into();
+    }
 
     if wire::hung_up(syscalls, state.request_in)
         && state.staged == 0
@@ -774,7 +813,32 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         state.phase = 1;
         return StepReturn::Done;
     }
+    arm_wake(state, syscalls);
     StepReturn::Continue
+}
+
+/// Ask for the next pass when work this step left behind can now move and
+/// nothing else would wake the adapter for it: a held message whose link the
+/// program has since freed (or lost), messages left past the step's budget,
+/// or a call left unread for reply room this step freed. Staged bytes a port
+/// refused wait for it to drain, and new input wakes the adapter, so neither
+/// needs arming.
+fn arm_wake(state: &State, syscalls: &SyscallTable) {
+    let room = state.staged + COMPLETION_FRAME + PAYLOAD_BYTES <= state.replies.len();
+    let message_waiting = if state.pending_len != 0 {
+        let slot = wsf::conn_id(&state.pending) as usize;
+        slot >= LINKS
+            || state
+                .links
+                .get(slot)
+                .is_some_and(|link| !link.live || !link.message_ready)
+    } else {
+        wire::has_input(syscalls, state.frames_in)
+    };
+    if message_waiting || (room && wire::has_input(syscalls, state.request_in)) {
+        // SAFETY: the table is the one the loader handed this module.
+        unsafe { dev_wake_self(syscalls) };
+    }
 }
 
 fluxor_rt::wasm_entry!();

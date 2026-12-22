@@ -96,8 +96,8 @@ fluxor_rt::define_params! {
 
     1, goal, u8, 0, enum { script=0, module=1 }
         => |s, d, len| { s.goal = p_u8(d, len, 0, GOAL_SCRIPT); };
-    2, empty_wait, u32, EMPTY_WAIT_STEPS
-        => |s, d, len| { s.empty_wait = p_u32(d, len, 0, EMPTY_WAIT_STEPS); };
+    2, empty_wait_ms, u32, EMPTY_WAIT_MS
+        => |s, d, len| { s.empty_wait_ms = p_u32(d, len, 0, EMPTY_WAIT_MS); };
 }
 
 /// Take the graph's parameters, or the defaults where it gave none.
@@ -112,15 +112,14 @@ unsafe fn apply_params(state: &mut State, params: *const u8, params_len: usize) 
     }
 }
 
-/// Default for `empty_wait`: steps a hung-up empty source is given before it
-/// is taken at its word.
+/// Default for `empty_wait_ms`: milliseconds a hung-up empty source is given
+/// before it is taken at its word.
 ///
-/// Small on purpose. Every real producer writes within a few steps of the
-/// graph settling, so this is imperceptible to a person at a terminal -- 64
-/// ticks is 6.4 ms at the 100 us tick the CLI graphs use -- and ample on a
-/// board. It exists only to outlast a channel that reports hung-up before
-/// its producer has written, which bcm2712 does.
-const EMPTY_WAIT_STEPS: u32 = 64;
+/// Small on purpose. Every real producer writes within a few milliseconds of
+/// the graph settling, so this is imperceptible to a person at a terminal and
+/// ample on a board. It exists only to outlast a channel that reports
+/// hung-up before its producer has written, which bcm2712 does.
+const EMPTY_WAIT_MS: u32 = 64;
 
 const UNIT_CODE_CAPACITY: usize = 48 * 1024;
 const UNIT_POINT_CAPACITY: usize = 2048;
@@ -135,11 +134,13 @@ const EVAL_SITE_CAPACITY: usize = 2048;
 #[repr(C)]
 struct State {
     syscalls: *const SyscallTable,
-    /// Steps a hung-up EMPTY source stream is read as "not yet" before it is
-    /// read as an empty source. See the wait in `module_step`.
-    empty_wait: u32,
-    /// How many of those steps have passed.
-    empty_waited: u32,
+    /// Milliseconds a hung-up EMPTY source stream is read as "not yet" before
+    /// it is read as an empty source. See the wait in `module_step`.
+    empty_wait_ms: u32,
+    /// When that wait began, on the wrapping millisecond clock; read only
+    /// once `empty_started`.
+    empty_from_ms: u32,
+    empty_started: bool,
     /// Whether this module has told the scheduler its outputs are
     /// meaningful. Fluxor gates a module until every forward upstream has
     /// signalled `StepOutcome::Ready` (3 from a PIC module), and a module
@@ -252,7 +253,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
 
     if state.phase == 3 {
         return StepReturn::Done;
@@ -278,7 +279,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // `stage_stream` answers `Complete` on `POLL_HUP`, and on bcm2712 a
         // channel reports hung-up before its producer has ever written to
         // it. Taking that as a whole source made this module compile
-        // nothing, fail, push a diagnostic and retire, within a few steps of
+        // nothing, fail, push a diagnostic and retire, within milliseconds of
         // boot -- and a module that retires hangs up its own ports, so the
         // isolate downstream staged ITS empty stream and retired too. That
         // cascade is what sixteen rig runs recorded as an engine that never
@@ -287,50 +288,68 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // But waiting forever is wrong too: a graph that really does hand a
         // compiler an empty source -- `phasor` with nothing on standard
         // input -- must get the failure in words, not a hang. So the wait is
-        // bounded. `empty_wait` steps of a hung-up empty stream are read as
-        // "not yet"; past that it is an empty source and answers as one.
+        // bounded. `empty_wait_ms` of a hung-up empty stream are read as
+        // "not yet"; past that it is an empty source and answers as one. A
+        // source that arrives in the meantime wakes this module; the window
+        // ends the wait.
         //
         // The default is small because every real producer writes within a
-        // few steps of the graph settling: it is imperceptible to a person
-        // at a terminal and ample on a board. A graph that deliberately
-        // holds its source back longer than that says so.
-        if state.source_length == 0 && state.empty_waited < state.empty_wait {
-            state.empty_waited = state.empty_waited.saturating_add(1);
-            return StepReturn::Continue;
+        // few milliseconds of the graph settling: it is imperceptible to a
+        // person at a terminal and ample on a board. A graph that
+        // deliberately holds its source back longer than that says so.
+        if state.source_length == 0 {
+            // SAFETY: one call through the loader's table, no arguments.
+            let now = unsafe { dev_millis(syscalls) } as u32;
+            if !state.empty_started {
+                state.empty_started = true;
+                state.empty_from_ms = now;
+            }
+            let waited = now.wrapping_sub(state.empty_from_ms);
+            if waited < state.empty_wait_ms {
+                let left = state.empty_wait_ms - waited;
+                // SAFETY: as above.
+                unsafe { dev_wake_in(syscalls, left.saturating_mul(1000)) };
+                return StepReturn::Continue;
+            }
         }
         state.failed = !compile(state);
         state.phase = 1;
-        return StepReturn::Continue;
     }
 
-    // Write the image out, one bounded write at a time.
+    // Write the image out, one bounded write at a time. Each phase hands on
+    // to the next in the same step; one that waits does so on its port,
+    // whose refused write or full poll wakes this module.
     if state.phase == 1 {
         if state.failed {
             // A failure leaves as numbers on its own port; nothing here turns
             // it into words.
-            if state.has_diagnostic
-                && state.diagnostic_out >= 0
-                && !wire::push_progress(
+            if state.has_diagnostic && state.diagnostic_out >= 0 {
+                match wire::push_progress(
                     syscalls,
                     state.diagnostic_out,
                     &state.diagnostic,
                     &mut state.diagnostic_written,
-                )
-            {
-                return StepReturn::Continue;
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => return StepReturn::Continue,
+                    Err(refused) => return refused.into(),
+                }
             }
-            state.phase = 2;
-            return StepReturn::Continue;
+        } else {
+            let image = state.image.get(..state.image_length).unwrap_or(&[]);
+            match wire::push_progress(syscalls, state.image_out, image, &mut state.written) {
+                Ok(true) => {}
+                Ok(false) => return StepReturn::Continue,
+                Err(refused) => return refused.into(),
+            }
         }
-        let image = state.image.get(..state.image_length).unwrap_or(&[]);
-        if wire::push_progress(syscalls, state.image_out, image, &mut state.written) {
-            state.phase = 2;
-        }
-        return StepReturn::Continue;
+        state.phase = 2;
     }
 
-    if !wire::push_exit(syscalls, state.exit_out, state.failed) {
-        return StepReturn::Continue;
+    match wire::push_exit(syscalls, state.exit_out, state.failed) {
+        Ok(true) => {}
+        Ok(false) => return StepReturn::Continue,
+        Err(refused) => return refused.into(),
     }
     state.phase = 3;
     // A source that does not compile is an outcome, not a fault: the exit status

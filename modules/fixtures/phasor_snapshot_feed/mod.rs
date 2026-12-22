@@ -2,9 +2,9 @@
 //!
 //! Sends one `binding::SnapshotFrame` for the member `name`
 //! (`<interface>#<member>`) per value in `values` (a comma list of whole
-//! numbers), `every` steps apart, the first at once. Each carries the value
-//! as the member's number and `<record><value>` as its record. After the
-//! last it sends nothing and keeps running.
+//! numbers), `every_ms` milliseconds apart, the first at once. Each carries
+//! the value as the member's number and `<record><value>` as its record.
+//! Once the last has left, it completes.
 
 #![cfg_attr(not(feature = "host-test"), no_std)]
 
@@ -47,8 +47,12 @@ struct State {
     values_length: usize,
     record: [u8; RECORD_BYTES],
     record_length: usize,
-    every: u32,
-    wait: u32,
+    /// Milliseconds between two values.
+    every_ms: u32,
+    /// When the next value is due, on the wrapping millisecond clock; read
+    /// only once one has been sent.
+    due_ms: u32,
+    sent: bool,
     cursor: usize,
     /// One frame and its record, staged until the port takes them whole.
     staged: [u8; SNAPSHOT_FRAME + RECORD_BYTES + 20],
@@ -74,8 +78,8 @@ fluxor_rt::define_params! {
         => |s, d, len| { take(&mut s.name, &mut s.name_length, d, len); };
     2, values, str, 0
         => |s, d, len| { take(&mut s.values, &mut s.values_length, d, len); };
-    3, every, u32, 200
-        => |s, d, len| { s.every = p_u32(d, len, 0, 200); };
+    3, every_ms, u32, 20
+        => |s, d, len| { s.every_ms = p_u32(d, len, 0, 20); };
     4, record, str, 0
         => |s, d, len| { take(&mut s.record, &mut s.record_length, d, len); };
 }
@@ -139,25 +143,43 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     }
     // SAFETY: stored by `module_new`, live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
-    if state.written < state.staged_length {
-        wire::push_staged(
+    announce_ready!(state, syscalls);
+    // A frame the port has not taken whole waits for it to drain: the
+    // refused or short write, or the poll that found it full, wakes this
+    // module.
+    if state.staged_length != 0 {
+        if let Err(refused) = wire::push_staged(
             syscalls,
             state.snapshot_out,
             &state.staged,
             &mut state.staged_length,
             &mut state.written,
-        );
-        return StepReturn::Continue;
-    }
-    if state.wait > 0 {
-        state.wait -= 1;
-        return StepReturn::Continue;
+        ) {
+            return refused.into();
+        }
+        if state.staged_length != 0 {
+            return StepReturn::Continue;
+        }
     }
     let values_length = state.values_length.min(TEXT_BYTES);
+    // SAFETY: one call through the loader's table, with no arguments.
+    let now = unsafe { dev_millis(syscalls) } as u32;
+    if state.sent && (now.wrapping_sub(state.due_ms) as i32) < 0 {
+        if next_value(&state.values[..values_length], state.cursor).is_none() {
+            return StepReturn::Done;
+        }
+        // SAFETY: as above.
+        unsafe {
+            dev_wake_in(
+                syscalls,
+                state.due_ms.wrapping_sub(now).saturating_mul(1000),
+            )
+        };
+        return StepReturn::Continue;
+    }
     let Some((value, digits_at, after)) = next_value(&state.values[..values_length], state.cursor)
     else {
-        return StepReturn::Continue;
+        return StepReturn::Done;
     };
     // The record: the `record` text, then the value's digits.
     let mut record = [0u8; RECORD_BYTES + 20];
@@ -180,14 +202,31 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     state.staged_length = SNAPSHOT_FRAME + length;
     state.written = 0;
     state.cursor = after;
-    state.wait = state.every;
-    wire::push_staged(
+    state.sent = true;
+    state.due_ms = now.wrapping_add(state.every_ms);
+    if let Err(refused) = wire::push_staged(
         syscalls,
         state.snapshot_out,
         &state.staged,
         &mut state.staged_length,
         &mut state.written,
-    );
+    ) {
+        return refused.into();
+    }
+    if state.staged_length != 0 {
+        return StepReturn::Continue;
+    }
+    if next_value(&state.values[..values_length], state.cursor).is_none() {
+        return StepReturn::Done;
+    }
+    // SAFETY: as above.
+    unsafe {
+        if state.every_ms == 0 {
+            dev_wake_self(syscalls);
+        } else {
+            dev_wake_in(syscalls, state.every_ms.saturating_mul(1000));
+        }
+    }
     StepReturn::Continue
 }
 

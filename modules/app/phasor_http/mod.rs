@@ -212,6 +212,9 @@ struct State {
     /// A CREDIT or ABORT, behind the HEAD on the same port.
     control: [u8; CONTROL_BYTES],
     control_box: ExchangeOutbox,
+    /// The answer of the first record an outbox refused for good, or 0: the
+    /// step that meets it faults the adapter with it.
+    refused: i32,
     /// Body bytes the program has read and the provider has not yet been
     /// told it may send again.
     credit_owed: u32,
@@ -787,7 +790,10 @@ fn serve(state: &mut State, record: &CallRecord) {
         };
         // Held rather than written: the step loop places it, after the
         // completions this call stages, on the leg the scheme picked.
-        state.outbound_box.hold(length);
+        if let Err(answer) = state.outbound_box.hold(length) {
+            state.refused = answer;
+            return;
+        }
         state.exchange_port = port;
         state.credit_owed = 0;
         state.response = Response {
@@ -991,7 +997,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
     if state.phase == 1 {
         return StepReturn::Done;
     }
@@ -1012,6 +1018,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             apply_record(state, record.get(..read).unwrap_or(&[]));
         }
     }
+    let room_for_held = state.staged + COMPLETION_FRAME + PAYLOAD_BYTES <= state.replies.len();
     serve_held(state);
 
     // One call is taken only when there is room for what it may answer with.
@@ -1049,44 +1056,80 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // not heard of.
     // SAFETY: `syscalls` is the loader's table, and each record stays in its
     // buffer until its outbox reports it placed.
-    unsafe {
-        if state
-            .outbound_box
-            .flush(syscalls, state.exchange_port, &state.outbound)
-            && state
-                .control_box
-                .flush(syscalls, state.control_port, &state.control)
-        {
-            if state.abort_owed {
-                state.abort_owed = false;
-                if let Some(length) =
-                    write_abort(&state.abort_id, abort::UNDELIVERABLE, &mut state.control)
-                {
-                    state.control_port = state.abort_port;
-                    state
-                        .control_box
-                        .send(syscalls, state.control_port, &state.control, length);
-                }
-            } else if state.credit_owed > 0 && state.response.live {
-                let id = current_id(state);
-                if let Some(length) = write_credit(&id, state.credit_owed, &mut state.control) {
-                    state.credit_owed = 0;
-                    state.control_port = state.exchange_port;
-                    state
-                        .control_box
-                        .send(syscalls, state.control_port, &state.control, length);
-                }
-            }
-        }
+    if let Err(answer) = unsafe { place_records(state, syscalls) } {
+        state.refused = answer;
     }
-    wire::push_staged(
+    if state.refused != 0 {
+        return StepReturn::error(state.refused);
+    }
+    if let Err(refused) = wire::push_staged(
         syscalls,
         state.reply_out,
         &state.replies,
         &mut state.staged,
         &mut state.written,
-    );
+    ) {
+        return refused.into();
+    }
+    arm_wake(state, syscalls, room_for_held);
     StepReturn::Continue
+}
+
+/// Place the held request, then the CREDIT or ABORT that follows it on the
+/// same port: one that overtook its HEAD would name an exchange the provider
+/// has not heard of. `Err` with the answer of a record that can never land.
+///
+/// # Safety
+/// `syscalls` is the loader's table, and each record stays in its buffer
+/// until its outbox reports it placed.
+unsafe fn place_records(state: &mut State, syscalls: &SyscallTable) -> Result<(), i32> {
+    if !state
+        .outbound_box
+        .flush(syscalls, state.exchange_port, &state.outbound)?
+        || !state
+            .control_box
+            .flush(syscalls, state.control_port, &state.control)?
+    {
+        return Ok(());
+    }
+    if state.abort_owed {
+        state.abort_owed = false;
+        if let Some(length) = write_abort(&state.abort_id, abort::UNDELIVERABLE, &mut state.control)
+        {
+            state.control_port = state.abort_port;
+            state
+                .control_box
+                .send(syscalls, state.control_port, &state.control, length)?;
+        }
+    } else if state.credit_owed > 0 && state.response.live {
+        let id = current_id(state);
+        if let Some(length) = write_credit(&id, state.credit_owed, &mut state.control) {
+            state.credit_owed = 0;
+            state.control_port = state.exchange_port;
+            state
+                .control_box
+                .send(syscalls, state.control_port, &state.control, length)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ask for the next pass when work this step left behind can now move and
+/// nothing else would wake the adapter for it: held calls that stopped for
+/// reply room this step freed, a call left unread for the same reason, or a
+/// credit owed behind an abort that has just left. A record or reply a port
+/// refused waits for that port to drain, and new input wakes the adapter, so
+/// neither needs arming.
+fn arm_wake(state: &State, syscalls: &SyscallTable, room_for_held: bool) {
+    let room = state.staged + COMPLETION_FRAME + PAYLOAD_BYTES <= state.replies.len();
+    let boxes_clear = !state.outbound_box.holding() && !state.control_box.holding();
+    let waiting = (room && !room_for_held && state.held.iter().any(|held| held.live))
+        || (room && wire::has_input(syscalls, state.request_in))
+        || (boxes_clear && (state.abort_owed || (state.credit_owed > 0 && state.response.live)));
+    if waiting {
+        // SAFETY: the table is the one the loader handed this module.
+        unsafe { dev_wake_self(syscalls) };
+    }
 }
 
 fluxor_rt::wasm_entry!();

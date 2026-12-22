@@ -472,6 +472,30 @@ entry! {
     params apply_params
 }
 
+/// Ask for the next pass when a call or a reply waits on room this step
+/// freed: input is taken only when there is room for what it becomes, and a
+/// read that never happened leaves nothing to wake the router. Staged bytes
+/// a port refused wait for it to drain, which wakes the router by itself.
+fn arm_wake(state: &State, syscalls: &SyscallTable) {
+    let answer_room = state.completions_staged + COMPLETION_FRAME <= state.completions.len();
+    let forward_room = state
+        .legs
+        .iter()
+        .all(|leg| leg.requests_staged + CALL_FRAME + PAYLOAD_BYTES <= leg.requests.len());
+    let reply_room =
+        state.completions_staged + COMPLETION_FRAME + PAYLOAD_BYTES <= state.completions.len();
+    let waiting = (answer_room && forward_room && wire::has_input(syscalls, state.call_in))
+        || (reply_room
+            && state
+                .legs
+                .iter()
+                .any(|leg| wire::has_input(syscalls, leg.reply_in)));
+    if waiting {
+        // SAFETY: the table is the one the loader handed this module.
+        unsafe { dev_wake_self(syscalls) };
+    }
+}
+
 #[cfg_attr(not(feature = "host-test"), unsafe(no_mangle))]
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
@@ -487,7 +511,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
     if state.phase == 1 {
         return StepReturn::Done;
     }
@@ -555,24 +579,28 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         if let Some(this) = state.legs.get_mut(leg) {
             if this.request_out >= 0 {
-                wire::push_staged(
+                if let Err(refused) = wire::push_staged(
                     syscalls,
                     this.request_out,
                     &this.requests,
                     &mut this.requests_staged,
                     &mut this.requests_written,
-                );
+                ) {
+                    return refused.into();
+                }
             }
         }
         leg += 1;
     }
-    wire::push_staged(
+    if let Err(refused) = wire::push_staged(
         syscalls,
         state.completion_out,
         &state.completions,
         &mut state.completions_staged,
         &mut state.completions_written,
-    );
+    ) {
+        return refused.into();
+    }
 
     // The router is finished when the isolate has hung up and everything
     // staged has left. A call still outstanding at that point has nobody left
@@ -589,6 +617,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         state.phase = 1;
         return StepReturn::Done;
     }
+    arm_wake(state, syscalls);
     StepReturn::Continue
 }
 

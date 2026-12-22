@@ -340,7 +340,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
 
     if state.phase == 3 {
         return StepReturn::Done;
@@ -349,8 +349,10 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // Finish any report line that is still being written.
     if state.report_length > state.report_offset {
         let report = state.report.get(..state.report_length).unwrap_or(&[]);
-        if !wire::push_progress(syscalls, state.report_out, report, &mut state.report_offset) {
-            return StepReturn::Continue;
+        match wire::push_progress(syscalls, state.report_out, report, &mut state.report_offset) {
+            Ok(true) => {}
+            Ok(false) => return StepReturn::Continue,
+            Err(refused) => return refused.into(),
         }
         state.report_offset = 0;
         state.report_length = 0;
@@ -364,15 +366,17 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             state.report_length = length;
             state.report_offset = 0;
             state.line = state.line.saturating_add(1);
-            return StepReturn::Continue;
+            return next(syscalls);
         }
         state.phase = 2;
-        return StepReturn::Continue;
+        return next(syscalls);
     }
 
     if state.phase == 2 {
-        if !wire::push_exit(syscalls, state.exit_out, state.unexpected != 0) {
-            return StepReturn::Continue;
+        match wire::push_exit(syscalls, state.exit_out, state.unexpected != 0) {
+            Ok(true) => {}
+            Ok(false) => return StepReturn::Continue,
+            Err(refused) => return refused.into(),
         }
         state.phase = 3;
         return StepReturn::Done;
@@ -382,8 +386,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let offset = state.filled;
         let room = state.buffer.get_mut(offset..).unwrap_or(&mut []);
         if room.is_empty() {
+            // A full buffer holds a record still arriving; what drains from
+            // it makes room for the bytes waiting on the port.
+            let before = state.filled;
             drain(state);
-            return StepReturn::Continue;
+            if state.filled == before {
+                return StepReturn::Continue;
+            }
+            return next(syscalls);
         }
         let read = wire::read_available(syscalls, state.input, room);
         if read > 0 {
@@ -399,6 +409,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
 
     drain(state);
     state.phase = 1;
+    next(syscalls)
+}
+
+/// Answer `Continue` with the next pass asked for: the step handed on to work
+/// no input will arrive to wake. A write the port refused waits for it to
+/// drain instead, which wakes this module by itself.
+fn next(syscalls: &SyscallTable) -> StepReturn {
+    // SAFETY: the table is the one the loader handed this module.
+    unsafe { dev_wake_self(syscalls) };
     StepReturn::Continue
 }
 

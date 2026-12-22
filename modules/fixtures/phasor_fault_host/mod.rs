@@ -138,7 +138,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     // SAFETY: the table pointer was stored by `module_new` and checked
     // non-null above; the loader keeps it live for the module's lifetime.
     let syscalls = unsafe { &*state.syscalls };
-    announce_ready!(state);
+    announce_ready!(state, syscalls);
     if state.phase == 1 {
         return StepReturn::Done;
     }
@@ -178,13 +178,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
     }
 
-    wire::push_staged(
+    if let Err(refused) = wire::push_staged(
         syscalls,
         state.reply_out,
         &state.replies,
         &mut state.staged,
         &mut state.written,
-    );
+    ) {
+        return refused.into();
+    }
 
     if !state.hung_up && wire::hung_up(syscalls, state.request_in) {
         state.hung_up = true;
@@ -192,6 +194,15 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     if state.hung_up && state.staged == 0 && state.filled == 0 && state.payload_left == 0 {
         state.phase = 1;
         return StepReturn::Done;
+    }
+    // A request left unread for want of room this step freed has nothing
+    // else to wake the adapter; a reply the port refused waits for it to
+    // drain, which does.
+    if state.staged + COMPLETION_FRAME <= state.replies.len()
+        && wire::has_input(syscalls, state.request_in)
+    {
+        // SAFETY: the table is the one the loader handed this module.
+        unsafe { dev_wake_self(syscalls) };
     }
     StepReturn::Continue
 }

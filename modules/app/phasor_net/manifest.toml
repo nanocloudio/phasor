@@ -23,14 +23,16 @@ direction    = "output"
 content_type = "OctetStream"
 buffer_size  = 16384
 
-# Stream-surface commands to the network stack. The endpoint they name is the
-# one the graph gave this adapter, never one a program asked for.
+# Stream-surface commands to the network stack, one to a record: a header
+# and at most 8 KiB of payload. The endpoint they name is the one the graph
+# gave this adapter, never one a program asked for.
 [[ports]]
 name         = "net_out"
 index        = 1
 direction    = "output"
 content_type = "OctetStream"
 buffer_size  = 16384
+max_record   = 8195
 
 [observability]
 exempt = "adapter whose evidence is the completions it emits"
